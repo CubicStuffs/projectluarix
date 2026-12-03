@@ -1338,40 +1338,68 @@ async function updateCodeFromModal() {
 }
 
 async function createScript() {
-    const name = document.getElementById('new-script-name').value.trim(); 
-    const code = document.getElementById('new-script-code').value.trim(); 
+    const name = document.getElementById('new-script-name').value.trim();
+    const code = document.getElementById('new-script-code').value.trim();
     const keyless = document.getElementById('new-script-keyless').checked;
+
     if (!name || !code) return showToast("Name and code are required.");
-    const btn = document.getElementById('create-btn'); btn.textContent = "Obfuscating..."; btn.disabled = true;
-    
+
+    const btn = document.getElementById('create-btn');
+    btn.textContent = "Obfuscating...";
+    btn.disabled = true;
+
     try {
         const finalObfuscatedCode = luarixV8ObfuscateClient(code);
-        const res = await fetch('/api/create_script', { 
-            method: 'POST', headers: { 'Content-Type': 'application/json' }, 
-            body: JSON.stringify({ name, obfuscated_code: finalObfuscatedCode, original_code: code, api_key: currentAuth.api_key, keyless, obf_version: CURRENT_OBF_VERSION }) 
+
+        const payload = {
+            name,
+            obfuscated_code: finalObfuscatedCode,
+            api_key: currentAuth.api_key,
+            keyless,
+            obf_version: CURRENT_OBF_VERSION
+        };
+
+        // Sirf chhoti scripts ke liye original bhejo (Vercel body limit avoid)
+        if (new Blob([code]).size < 400 * 1024) {
+            payload.original_code = code;
+        }
+
+        const res = await fetch('/api/create_script', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
         });
 
         let data;
-        try { data = await res.json(); } 
-        catch (e) {
-            // Agar Vercel crash hota hai toh HTML return karta hai
-            if (res.status === 413) throw new Error("Script is too large for the server (Max 20MB).");
-            if (res.status === 504) throw new Error("Server timed out. Please try a smaller script.");
-            throw new Error(`Server error (${res.status}). Please check Vercel logs.`);
+        try {
+            data = await res.json();
+        } catch (e) {
+            if (res.status === 413) {
+                throw new Error("Request too large for server/Vercel body limit. Try a slightly smaller script.");
+            }
+            if (res.status === 504) {
+                throw new Error("Server timed out while processing the script.");
+            }
+            throw new Error(`Server error (${res.status}). Check Vercel logs.`);
         }
 
         if (!res.ok) throw new Error(data.error || "Failed to create script");
-        
+
         document.getElementById('create-modal').classList.remove('show');
-        document.getElementById('new-script-name').value = ''; document.getElementById('new-script-code').value = ''; document.getElementById('new-script-keyless').checked = false; 
+        document.getElementById('new-script-name').value = '';
+        document.getElementById('new-script-code').value = '';
+        document.getElementById('new-script-keyless').checked = false;
+
         await loadDashboard();
         openManageModal(data.id);
-    } catch (err) { 
-        showToast(err.message); 
-    } finally { 
-        btn.textContent = "Obfuscate & Save"; btn.disabled = false; 
+        showToast("✅ Script created successfully!");
+    } catch (err) {
+        showToast(err.message);
+    } finally {
+        btn.textContent = "Obfuscate & Save";
+        btn.disabled = false;
     }
-}
+ }
 
 async function loadKeys() {
     const tbody = document.getElementById('keys-tbody'); tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;padding:2rem;">Loading...</td></tr>';
