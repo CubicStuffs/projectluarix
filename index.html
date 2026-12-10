@@ -1441,6 +1441,28 @@ async function loadBlacklists() {
     }).join('');
 }
 
+async function removeBlacklist(discordId, scriptId) {
+    if (!confirm('Remove this user from blacklist?')) return;
+
+    try {
+        const res = await fetch(
+            `/api/manage?action=remove_blacklist&api_key=${currentAuth.api_key}&discord_id=${encodeURIComponent(discordId)}&script_id=${encodeURIComponent(scriptId)}`,
+            { method: 'POST' }
+        );
+
+        const data = await res.json().catch(() => ({}));
+
+        if (!res.ok) {
+            throw new Error(data.error || 'Failed to remove blacklist');
+        }
+
+        showToast('✅ Blacklist removed');
+        loadBlacklists();
+    } catch (err) {
+        showToast('❌ ' + err.message);
+    }
+}
+
 async function loadMonetizationSelect() {
     const res = await fetch('/api/manage?action=get_keys&api_key=' + currentAuth.api_key); const data = await res.json();
     const select = document.getElementById('mon-script-select');
