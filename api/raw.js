@@ -1,127 +1,117 @@
+// api/raw.js — Luarix hardened loader
+import crypto from 'crypto';
+
 export default async function handler(req, res) {
-    const { key } = req.query;
+  const { key } = req.query;
+  if (!key) return res.status(400).type('text/plain').send('-- Error: Missing script key.');
 
-    if (!key) {
-        return res.status(400).send('-- Error: Missing script key.');
+  const userAgent = req.headers['user-agent'] || '';
+  const isRoblox = userAgent.includes('Roblox') || userAgent.includes('WinInet');
+  const host = req.headers.host || 'luarix.vercel.app';
+  const apiBase = `https://${host}`;
+
+  // ============ Browser landing page ============
+  if (!isRoblox) {
+    const html = `<!DOCTYPE html>
+<html>
+<head>
+  <title>Luarix | Secure Loader</title>
+  <style>
+    body { background:#0a0a0a; color:#fff; font-family:monospace; padding:2rem; }
+    pre { background:#1a1a1a; padding:1rem; border-radius:6px; overflow-x:auto; }
+    h1 { color:#00ff88; }
+    p.note { color:#888; margin-top:1.5rem; }
+  </style>
+</head>
+<body>
+  <h1>Luarix | Secure Loader</h1>
+  <p>Copy the code below and paste it in your executor:</p>
+  <pre>loadstring(game:HttpGet("${apiBase}/api/raw?key=${key}"))()</pre>
+  <p class="note">Protected By Luarix</p>
+</body>
+</html>`;
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.status(200).send(html);
+  }
+
+  // ============ Roblox executor path ============
+  try {
+    // Fetch the obfuscated payload from pastes.dev
+    const response = await fetch(`https://api.pastes.dev/${key}`);
+    if (!response.ok) {
+      return res.status(404).type('text/plain').send('-- Error: Script not found.');
+    }
+    const scriptText = await response.text();
+
+    // Sanity check
+    if (!scriptText || scriptText.length < 32) {
+      return res.status(500).type('text/plain').send('-- Error: Payload too small.');
     }
 
-    const userAgent = req.headers['user-agent'] || '';
-    const isRoblox = userAgent.includes('Roblox') || userAgent.includes('WinInet');
+    // Generate one-time token
+    const token = crypto.randomBytes(16).toString('hex');
 
-    // If opening in a browser, show the custom landing page
-    if (!isRoblox) {
-        const html = `
-        <!DOCTYPE html>
-        <html lang="en">
-        <head>
-            <meta charset="UTF-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1.0">
-            <title>Luarix | Secure Loader</title>
-            <style>
-                body {
-                    background-color: #08080a;
-                    color: #ffffff;
-                    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-                    display: flex;
-                    justify-content: center;
-                    align-items: center;
-                    height: 100vh;
-                    margin: 0;
-                }
-                .container {
-                    background: #0f111a;
-                    padding: 2rem 3rem;
-                    border-radius: 12px;
-                    border: 1px solid #1a1d2d;
-                    text-align: center;
-                    box-shadow: 0 10px 30px rgba(0,0,0,0.5);
-                    max-width: 600px;
-                    width: 100%;
-                }
-                .title {
-                    display: flex;
-                    align-items: center;
-                    justify-content: center;
-                    gap: 10px;
-                    color: #f5c518;
-                    font-size: 1.2rem;
-                    font-weight: 700;
-                    margin-bottom: 1rem;
-                }
-                p {
-                    color: #8892b0;
-                    margin-bottom: 2rem;
-                    font-size: 0.9rem;
-                }
-                .code-box {
-                    background: #050505;
-                    padding: 1rem;
-                    border-radius: 8px;
-                    border: 1px solid #1a1d2d;
-                    font-family: monospace;
-                    color: #a5f3c4;
-                    word-break: break-all;
-                    text-align: left;
-                    position: relative;
-                    font-size: 0.85rem;
-                }
-                .copy-btn {
-                    position: absolute;
-                    top: 10px;
-                    right: 10px;
-                    background: #f5c518;
-                    color: #000;
-                    border: none;
-                    padding: 0.4rem 0.8rem;
-                    border-radius: 4px;
-                    font-weight: bold;
-                    cursor: pointer;
-                    font-size: 0.75rem;
-                }
-                .footer {
-                    margin-top: 2rem;
-                    font-size: 0.8rem;
-                    color: #555;
-                }
-                .footer span {
-                    color: #f5c518;
-                    font-weight: bold;
-                }
-            </style>
-        </head>
-        <body>
-            <div class="container">
-                <div class="title">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line><polyline points="10 9 9 9 8 9"></polyline></svg>
-                    Loadstring
-                </div>
-                <p>Copy the code below to execute the script.</p>
-                <div class="code-box">
-                    <button class="copy-btn" onclick="navigator.clipboard.writeText('script_key = \\'KEY\\'; loadstring(game:HttpGet(\\'${req.headers.host ? 'https://' + req.headers.host : 'https://luarix.vercel.app'}/api/raw?key=${key}\\'))()')">Copy</button>
-                    <code>script_key = "KEY";<br>loadstring(game:HttpGet("${req.headers.host ? 'https://' + req.headers.host : 'https://luarix.vercel.app'}/api/raw?key=${key}"))()</code>
-                </div>
-                <div class="footer">
-                    Protected By <span>Luarix</span>
-                </div>
-            </div>
-        </body>
-        </html>
-        `;
-        res.setHeader('Content-Type', 'text/html');
-        return res.status(200).send(html);
-    }
+    // Store payload + token in memory
+    // NOTE: Vercel serverless me Map persist nahi hota between cold starts.
+    // Production ke liye Vercel KV / Upstash Redis / Supabase use karo.
+    const store = globalThis.__luarixPayloads || (globalThis.__luarixPayloads = new Map());
+    store.set(key, {
+      payload: scriptText,
+      token,
+      expires: Date.now() + 60 * 1000, // 60 seconds
+    });
 
-    // If Roblox executor, return code
-    try {
-        const response = await fetch(`https://api.pastes.dev/${key}`);
-        if (!response.ok) {
-            return res.status(404).send('-- Error: Script not found on host.');
-        }
-        const scriptText = await response.text();
-        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.status(200).send(scriptText);
-    } catch (error) {
-        res.status(500).send('-- Error fetching script.');
-    }
+    // Build hardened loader Lua
+    const payloadUrl = `${apiBase}/api/payload?id=${encodeURIComponent(key)}`;
+    const loader = `
+-- Luarix hardened loader
+local _rawget = rawget
+local _pcall  = pcall
+local _type   = type
+local _tostr  = tostring
+local _env    = (getfenv and getfenv()) or _G
+
+-- Anti-dumper env check
+if _env.visualizer or _env.saveinstance or _env.decompile or _env.dumpstring then
+  return
+end
+
+-- Fetch helper: HttpService first, then exploit request fallback
+local function _fetch(url, headers)
+  local ok, res = _pcall(function()
+    return game:GetService("HttpService"):GetAsync(url, true, headers)
+  end)
+  if ok and _type(res) == "string" then return res end
+  local req = (syn and syn.request) or (http and http.request) or http_request or request
+  if req then
+    local ok2, r = _pcall(req, { Url = url, Method = "GET", Headers = headers })
+    if ok2 and r and r.Body then return r.Body end
+  end
+  return nil
+end
+
+local _body = _fetch("${payloadUrl}", {
+  ["X-Token"] = "${token}",
+  ["X-Exec"]  = _tostr((identifyexecutor and identifyexecutor()) or "unknown"),
+})
+
+-- Payload sanity
+if _type(_body) ~= "string" or #_body < 32 then return end
+if not _body:find("--INTEG:", 1, true) then return end
+
+-- Raw loadstring (bypass hooks)
+local _ls = _rawget(_G, "loadstring") or _rawget(_G, "load")
+if _type(_ls) ~= "function" then return end
+
+local _fn = _pcall(_ls, _body)
+if not _fn or _type(_fn) ~= "function" then return end
+_pcall(_fn)
+`.trim();
+
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    return res.status(200).send(loader);
+  } catch (error) {
+    return res.status(500).type('text/plain').send('-- Error fetching script.');
+  }
 }
