@@ -1,14 +1,10 @@
 {
   "rewrites": [
+    { "source": "/", "destination": "/index.html" },
     { "source": "/api/loader/:id", "destination": "/api/loader?id=:id" }
   ],
   "functions": {
-    "api/create_script.js": {
-      "maxDuration": 60,
-      "memory": 1024
-    },
-    "api/*.js": {
-      "maxDuration": 30
-    }
+    "api/create_script.js": { "maxDuration": 60, "memory": 1024 },
+    "api/*.js": { "maxDuration": 30 }
   }
 }
