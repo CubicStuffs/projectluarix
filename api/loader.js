@@ -1,4 +1,6 @@
 // api/loader.js
+// Yeh sirf helper hai — koi route nahi banata.
+// generateLoader() call karke Lua string user ko do.
 
 function generateLoader({ payloadId, token, apiBase }) {
   const url = `${apiBase}/api/payload?id=${encodeURIComponent(payloadId)}`;
@@ -10,7 +12,6 @@ local _type   = type
 local _tostr  = tostring
 local _env    = (getfenv and getfenv()) or _G
 
--- Abort if known dumper hooks present
 if _env.visualizer or _env.saveinstance or _env.decompile then return end
 
 local function _fetch(u, h)
@@ -38,60 +39,10 @@ if not _body:find("--INTEG:", 1, true) then return end
 local _ls = _rawget(_G, "loadstring") or _rawget(_G, "load")
 if _type(_ls) ~= "function" then return end
 
-local _fn, _err = _pcall(_ls, _body)
+local _fn = _pcall(_ls, _body)
 if not _fn or _type(_fn) ~= "function" then return end
 _pcall(_fn)
 `.trim();
 }
 
-// ---- Framework helpers ----
-
-// Express handler factory: pass your db ({ get, set }) and API base URL
-function createExpressHandler(db, apiBase) {
-  return (req, res) => {
-    const id = req.query && req.query.id;
-    if (!id) return res.status(400).type('text/plain').send('missing id');
-
-    const record = db.get(id);
-    if (!record) return res.status(404).type('text/plain').send('not found');
-    if (Date.now() > record.expires) {
-      db.del && db.del(id);
-      return res.status(410).type('text/plain').send('expired');
-    }
-    if (!record.token) return res.status(403).type('text/plain').send('used');
-
-    // One-time token: null it out immediately
-    const token = record.token;
-    record.token = null;
-    db.set(id, record);
-
-    res.type('text/plain').send(
-      generateLoader({ payloadId: id, token, apiBase })
-    );
-  };
-}
-
-// Next.js Pages API handler
-function createNextHandler(db, apiBase) {
-  return async (req, res) => {
-    const id = req.query && req.query.id;
-    if (!id) { res.statusCode = 400; return res.end('missing id'); }
-
-    const record = db.get(id);
-    if (!record) { res.statusCode = 404; return res.end('not found'); }
-    if (Date.now() > record.expires) {
-      db.del && db.del(id);
-      res.statusCode = 410; return res.end('expired');
-    }
-    if (!record.token) { res.statusCode = 403; return res.end('used'); }
-
-    const token = record.token;
-    record.token = null;
-    db.set(id, record);
-
-    res.setHeader('Content-Type', 'text/plain');
-    res.end(generateLoader({ payloadId: id, token, apiBase }));
-  };
-}
-
-module.exports = { generateLoader, createExpressHandler, createNextHandler };
+module.exports = { generateLoader };
