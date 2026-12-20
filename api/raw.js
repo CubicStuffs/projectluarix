@@ -188,7 +188,7 @@ end
 
 -- Multi-fallback HTTP fetch with timeout (Delta mobile ke liye zaroori)
 local function _fetch(url)
-  local timeoutSec = 8
+  local timeoutSec = 3
 
   -- 1) request / http_request (Delta mobile me sabse reliable)
   local reqFn = (syn and syn.request) or (http and http.request) or http_request or request
