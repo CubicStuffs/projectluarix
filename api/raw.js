@@ -1,6 +1,7 @@
 // api/raw.js
 import crypto from 'crypto';
 import { createClient } from '@supabase/supabase-js';
+import { obfuscate } from '../lib/obfuscator.js';
 
 const SECRET =
   process.env.LUARIX_SECRET ||
@@ -10,21 +11,44 @@ const SECRET =
   'luarix_fallback_secret_key';
 
 const CHUNK_SIZE = 350000;
+const CHALLENGE_TTL_MS = 180 * 1000; // 3 min
+const TOKEN_TTL_MS = 300 * 1000;     // 5 min
 
-function signToken(key, expiresAt) {
-  const data = `${key}.${expiresAt}`;
-  const sig = crypto.createHmac('sha256', SECRET).update(data).digest('hex');
-  return `${expiresAt}.${sig}`;
+function signChallenge(key, exp, nonce) {
+  const sig = crypto.createHmac('sha256', SECRET).update(`${key}.${exp}.${nonce}`).digest('hex');
+  return `${exp}.${nonce}.${sig}`;
 }
 
-function verifyToken(key, token) {
+function verifyChallenge(key, challenge) {
+  if (!challenge || typeof challenge !== 'string') return false;
+  const parts = challenge.split('.');
+  if (parts.length !== 3) return false;
+  const exp = parseInt(parts[0], 10);
+  const nonce = parts[1];
+  const sig = parts[2];
+  if (!Number.isFinite(exp) || Date.now() > exp) return false;
+  const expected = crypto.createHmac('sha256', SECRET).update(`${key}.${exp}.${nonce}`).digest('hex');
+  try {
+    return crypto.timingSafeEqual(Buffer.from(sig, 'hex'), Buffer.from(expected, 'hex'));
+  } catch {
+    return sig === expected;
+  }
+}
+
+function signPayloadToken(key, exp, nonce, fp) {
+  const sig = crypto.createHmac('sha256', SECRET).update(`${key}.${exp}.${nonce}.${fp}`).digest('hex');
+  return `${exp}.${nonce}.${sig}`;
+}
+
+function verifyPayloadToken(key, token, fp) {
   if (!token || typeof token !== 'string') return false;
   const parts = token.split('.');
-  if (parts.length !== 2) return false;
-  const expiresAt = parseInt(parts[0], 10);
-  const sig = parts[1];
-  if (!Number.isFinite(expiresAt) || Date.now() > expiresAt) return false;
-  const expected = crypto.createHmac('sha256', SECRET).update(`${key}.${expiresAt}`).digest('hex');
+  if (parts.length !== 3) return false;
+  const exp = parseInt(parts[0], 10);
+  const nonce = parts[1];
+  const sig = parts[2];
+  if (!Number.isFinite(exp) || Date.now() > exp) return false;
+  const expected = crypto.createHmac('sha256', SECRET).update(`${key}.${exp}.${nonce}.${fp}`).digest('hex');
   try {
     return crypto.timingSafeEqual(Buffer.from(sig, 'hex'), Buffer.from(expected, 'hex'));
   } catch {
@@ -37,7 +61,7 @@ function luaError(msg) {
 }
 
 export default async function handler(req, res) {
-  const { key, payload, token, browser, chunk } = req.query;
+  const { key, payload, token, browser, chunk, challenge, nonce, fp } = req.query;
 
   const ua = (req.headers['user-agent'] || '').toLowerCase();
   const secFetchMode = (req.headers['sec-fetch-mode'] || '').toLowerCase();
@@ -50,6 +74,14 @@ export default async function handler(req, res) {
     return res.status(400).send(luaError('Missing script key.'));
   }
 
+  // Block known Discord/CLI scrapers on Stage 1 (not browser HTML, not executor)
+  const isKnownScraper = /(discordbot|synct?rypt|devirtualizer|curl\/|wget\/|python-|node-fetch|axios|postmanruntime|insomnia|go-http-client)/i.test(ua);
+  if (isKnownScraper && !browser && !payload) {
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    return res.status(403).send(luaError('Automated script fetching is blocked.'));
+  }
+
+  // Browser landing page
   const isBrowserNav =
     browser === '1' ||
     (secFetchMode === 'navigate' && accept.includes('text/html') && !payload && !token);
@@ -93,9 +125,34 @@ export default async function handler(req, res) {
       return res.status(403).send(luaError('Script is Disabled by owner (Kill Switch ON).'));
     }
 
-    // Step 2: Payload chunks
+    // ========== AUTH HANDSHAKE ==========
+    if (payload === 'auth') {
+      if (!verifyChallenge(key, challenge)) {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        return res.status(403).send(luaError('Invalid or expired challenge.'));
+      }
+      if (!nonce || typeof nonce !== 'string' || nonce.length < 4 || nonce.length > 64) {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        return res.status(400).send(luaError('Missing runtime nonce.'));
+      }
+      if (!fp || typeof fp !== 'string' || fp.length < 4 || fp.length > 128) {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        return res.status(400).send(luaError('Missing runtime fingerprint.'));
+      }
+
+      const tokenExp = Date.now() + TOKEN_TTL_MS;
+      const signedToken = signPayloadToken(key, tokenExp, nonce, fp);
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      return res.status(200).send(signedToken);
+    }
+
+    // ========== CHUNK FETCH ==========
     if (payload === '1') {
-      if (!verifyToken(key, token)) {
+      if (!fp || typeof fp !== 'string') {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        return res.status(403).send(luaError('Missing fingerprint on chunk fetch.'));
+      }
+      if (!verifyPayloadToken(key, token, fp)) {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         return res.status(403).send(luaError('Invalid or expired token. Re-run loader.'));
       }
@@ -129,15 +186,15 @@ export default async function handler(req, res) {
       return res.status(200).send(body);
     }
 
-    // Step 1: Loader
-    const expiresAt = Date.now() + 15 * 60 * 1000;
-    const signedToken = signToken(key, expiresAt);
+    // ========== STAGE 1: OBFUSCATED LOADER ==========
+    const challengeExp = Date.now() + CHALLENGE_TTL_MS;
+    const challengeNonce = crypto.randomBytes(6).toString('hex');
+    const challengeStr = signChallenge(key, challengeExp, challengeNonce);
+
     const bypassSecret = process.env.VERCEL_AUTOMATION_BYPASS_SECRET || '';
     const bypassParam = bypassSecret ? `&x-vercel-protection-bypass=${encodeURIComponent(bypassSecret)}` : '';
-    const payloadBase = `${apiBase}/api/raw?key=${encodeURIComponent(key)}&payload=1&token=${encodeURIComponent(signedToken)}${bypassParam}`;
 
-    const loader = `
--- Luarix hardened loader (chunked + mobile safe)
+    const rawLoader = `
 local _rawget = rawget
 local _pcall  = pcall
 local _type   = type
@@ -199,14 +256,77 @@ local function _fetch(url)
   return nil
 end
 
+local function _calcFp()
+  local exec = "unknown"
+  local place = "0"
+  local job = ""
+  local hwid = ""
+  _pcall(function() if identifyexecutor then exec = _tostr(identifyexecutor()) end end)
+  _pcall(function() place = _tostr(game.PlaceId) end)
+  _pcall(function() job = _tostr(game.JobId) end)
+  _pcall(function()
+    if syn and syn.get_hwid then hwid = _tostr(syn.get_hwid())
+    elseif gethwid then hwid = _tostr(gethwid()) end
+  end)
+  local raw = exec .. "|" .. place .. "|" .. job .. "|" .. hwid
+  local hash = 2166136261
+  local bxor = (bit32 and bit32.bxor) or function(a,b)
+    local r,p=0,1
+    while a>0 or b>0 do
+      local aa,bb=a%2,b%2
+      if aa~=bb then r=r+p end
+      a=math.floor(a/2) b=math.floor(b/2) p=p*2
+    end
+    return r
+  end
+  local mul = (bit32 and bit32.mul) or function(a,b)
+    a,b=a%4294967296,b%4294967296
+    local alo,ahi=a%65536,math.floor(a/65536)
+    local blo,bhi=b%65536,math.floor(b/65536)
+    local lo=alo*blo
+    local mid=(alo*bhi+ahi*blo)%65536
+    return (lo+mid*65536)%4294967296
+  end
+  for i=1,#raw do
+    hash = bxor(hash, string.byte(raw, i))
+    hash = mul(hash, 16777619)
+  end
+  return string.format("%08x", math.floor(hash) % 4294967296)
+end
+
+local apiBase = ${JSON.stringify(apiBase)}
+local scriptKey = ${JSON.stringify(key)}
+local challenge = ${JSON.stringify(challengeStr)}
+local bypassParam = ${JSON.stringify(bypassParam)}
+
+local fp = _calcFp()
+local nonce = string.format("%x%x", math.random(100000, 999999), math.floor((tick()*1000) % 0xFFFFFF))
+
+local authUrl = apiBase .. "/api/raw?key=" .. scriptKey .. "&payload=auth&nonce=" .. nonce .. "&fp=" .. fp .. "&challenge=" .. challenge .. bypassParam
+local tokenBody = _fetch(authUrl)
+if _type(tokenBody) ~= "string" or #tokenBody < 4 then
+  warn("[Luarix] Auth handshake failed (HTTP blocked or timed out).")
+  return
+end
+if tokenBody:find("^%-%- Error") then
+  local _efn = _ls(tokenBody)
+  if _efn then _pcall(_efn) end
+  return
+end
+local signedToken = tokenBody:match("^%s*(.-)%s*$")
+if not signedToken or signedToken == "" then
+  warn("[Luarix] Auth token empty.")
+  return
+end
+
 local parts = {}
 local totalChunks = nil
 local idx = 0
 local maxChunks = 200
-local baseUrl = ${JSON.stringify(payloadBase)}
+local chunkBase = apiBase .. "/api/raw?key=" .. scriptKey .. "&payload=1&token=" .. signedToken .. "&fp=" .. fp .. bypassParam
 
 while idx < maxChunks do
-  local url = baseUrl .. "&chunk=" .. _tostr(idx)
+  local url = chunkBase .. "&chunk=" .. _tostr(idx)
   local body = _fetch(url)
   if _type(body) ~= "string" or #body == 0 or body == "--EOF--" then break end
 
@@ -229,7 +349,7 @@ while idx < maxChunks do
 end
 
 if #parts == 0 then
-  warn("[Luarix] Failed to fetch payload chunks (HTTP blocked or timed out).")
+  warn("[Luarix] Failed to fetch payload chunks.")
   return
 end
 
@@ -240,15 +360,12 @@ if _type(_body) ~= "string" or #_body < 8 then
   warn("[Luarix] Empty payload after chunk concat.")
   return
 end
-
-if _body:find("<html") or _body:find("<!DOCTYPE") or _body:find("^{") then
-  warn("[Luarix] Server returned HTML/JSON instead of Lua. Check deployment.")
+if _body:sub(1, 8) ~= "--INTEG:" then
+  warn("[Luarix] Payload integrity marker missing.")
   return
 end
-
-if _body:find("^%-%- Error") then
-  local _efn = _ls(_body)
-  if _efn then _pcall(_efn) end
+if _body:find("<html") or _body:find("<!DOCTYPE") or _body:find("^{") then
+  warn("[Luarix] Server returned HTML/JSON instead of Lua.")
   return
 end
 
@@ -268,9 +385,17 @@ if not _runOk then
 end
 `.trim();
 
+    // Stage 1 loader ko bhi obfuscate karke bhejo
+    let obfLoader;
+    try {
+      obfLoader = obfuscate(rawLoader, { maxSize: 2_000_000 });
+    } catch (e) {
+      obfLoader = rawLoader; // fallback (should not happen)
+    }
+
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Access-Control-Allow-Origin', '*');
-    return res.status(200).send(loader);
+    return res.status(200).send(obfLoader);
   } catch (e) {
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     return res.status(500).send(luaError('Server exception: ' + (e && e.message ? e.message : 'unknown')));
