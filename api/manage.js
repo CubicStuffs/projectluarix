@@ -6,27 +6,46 @@ import { obfuscate } from '../lib/obfuscator.js';
 export default async function handler(req, res) {
   try {
     const supabaseUrl = process.env.SUPABASE_URL;
-    const supabaseKey = process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
-    if (!supabaseUrl || !supabaseKey) return res.status(500).json({ error: 'Supabase config missing' });
+    const supabaseKey =
+      process.env.SUPABASE_SERVICE_KEY ||
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.SUPABASE_ANON_KEY;
+
+    if (!supabaseUrl || !supabaseKey) {
+      return res.status(500).json({ error: 'Supabase config missing' });
+    }
 
     const supabase = createClient(supabaseUrl, supabaseKey);
     const action = req.query.action;
     const api_key = req.query.api_key;
     const script_id = req.query.script_id;
+
     if (!api_key) return res.status(401).json({ error: 'Missing api_key' });
 
-    const body = typeof req.body === 'string' ? (() => { try { return JSON.parse(req.body); } catch { return {}; } })() : (req.body || {});
+    const body =
+      typeof req.body === 'string'
+        ? (() => { try { return JSON.parse(req.body); } catch { return {}; } })()
+        : (req.body || {});
 
-    // ========== GET STATS ==========
+    // ========== GET STATS (lightweight - no code fetched) ==========
     if (action === 'get_stats') {
-      const { data: scripts } = await supabase.from('scripts').select('*').eq('api_key', api_key);
+      const { data: scripts } = await supabase
+        .from('scripts')
+        .select('executions')
+        .eq('api_key', api_key);
+
       const list = scripts || [];
       let totalExecutions = 0;
       list.forEach(s => { totalExecutions += s.executions || 0; });
+
       if (totalExecutions === 0) {
-        const { data: keys } = await supabase.from('keys').select('executions').eq('api_key', api_key);
+        const { data: keys } = await supabase
+          .from('keys')
+          .select('executions')
+          .eq('api_key', api_key);
         (keys || []).forEach(k => { totalExecutions += k.executions || 0; });
       }
+
       return res.status(200).json({ totalExecutions, totalProjects: list.length });
     }
 
@@ -45,23 +64,38 @@ export default async function handler(req, res) {
       return res.status(200).json({ labels, executions, keys });
     }
 
-    // ========== GET KEYS & SCRIPTS ==========
+    // ========== GET KEYS & SCRIPTS (lightweight - no lua_code!) ==========
     if (action === 'get_keys') {
-      const { data: scripts } = await supabase.from('scripts').select('*').eq('api_key', api_key).order('created_at', { ascending: true });
-      const { data: keys } = await supabase.from('keys').select('*').eq('api_key', api_key);
+      const { data: scripts } = await supabase
+        .from('scripts')
+        .select('id, name, keyless, is_disabled, obf_version, executions, created_at')
+        .eq('api_key', api_key)
+        .order('created_at', { ascending: true });
+
+      const { data: keys } = await supabase
+        .from('keys')
+        .select('*')
+        .eq('api_key', api_key);
+
       return res.status(200).json({ scripts: scripts || [], keys: keys || [] });
     }
 
-    // ========== GET SCRIPT DETAILS ==========
+    // ========== GET SCRIPT DETAILS (fetch code only when modal opens) ==========
     if (action === 'get_script_details') {
-      const { data: s, error } = await supabase.from('scripts').select('*').eq('id', script_id).eq('api_key', api_key).single();
+      const { data: s, error } = await supabase
+        .from('scripts')
+        .select('id, lua_code, obfuscated_code, code, original_code, source_code')
+        .eq('id', script_id)
+        .eq('api_key', api_key)
+        .single();
+
       if (error || !s) return res.status(404).json({ error: 'Script not found' });
       const code = s.lua_code || s.obfuscated_code || s.code || '';
       const orig = s.original_code || s.source_code || '';
       return res.status(200).json({ code, original_code: orig });
     }
 
-    // ========== UPDATE SCRIPT CODE (FIXED) ==========
+    // ========== UPDATE SCRIPT CODE ==========
     if (action === 'update_script_code' && req.method === 'POST') {
       const originalCode = body.original_code;
       const obfVersion = body.obf_version || 'v9.0';
@@ -82,16 +116,21 @@ export default async function handler(req, res) {
         obf_version: obfVersion
       };
 
-      // Try updating lua_code first, fallback to obfuscated_code
       let updated = false;
       let lastErr = null;
       for (const col of ['lua_code', 'obfuscated_code']) {
-        const { error } = await supabase.from('scripts').update({ ...updatePayload, [col]: finalObf }).eq('id', script_id).eq('api_key', api_key);
+        const { error } = await supabase
+          .from('scripts')
+          .update({ ...updatePayload, [col]: finalObf })
+          .eq('id', script_id)
+          .eq('api_key', api_key);
         if (!error) { updated = true; break; }
         lastErr = error;
       }
 
-      if (!updated) return res.status(500).json({ error: 'Update failed: ' + (lastErr?.message || 'unknown') });
+      if (!updated) {
+        return res.status(500).json({ error: 'Update failed: ' + (lastErr?.message || 'unknown') });
+      }
       return res.status(200).json({ success: true });
     }
 
@@ -118,7 +157,9 @@ export default async function handler(req, res) {
     // ========== GENERATE KEY ==========
     if (action === 'generate_key' && req.method === 'POST') {
       const key = crypto.randomBytes(16).toString('hex');
-      const { error } = await supabase.from('keys').insert({ key, script_id, api_key, hwid: null, expires_at: null, executions: 0 });
+      const { error } = await supabase
+        .from('keys')
+        .insert({ key, script_id, api_key, hwid: null, expires_at: null, executions: 0 });
       if (error) return res.status(500).json({ error: error.message });
       return res.status(200).json({ success: true, key });
     }
@@ -132,7 +173,11 @@ export default async function handler(req, res) {
     // ========== SAVE MONETIZATION ==========
     if (action === 'save_monetization' && req.method === 'POST') {
       const { provider, link } = req.query;
-      await supabase.from('scripts').update({ monetization_provider: provider, monetization_link: link }).eq('id', script_id).eq('api_key', api_key);
+      await supabase
+        .from('scripts')
+        .update({ monetization_provider: provider, monetization_link: link })
+        .eq('id', script_id)
+        .eq('api_key', api_key);
       return res.status(200).json({ success: true });
     }
 
