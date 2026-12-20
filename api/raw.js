@@ -22,7 +22,8 @@ function verifyToken(key, token) {
   const expiresAt = parseInt(parts[0], 10);
   const sig = parts[1];
   if (!Number.isFinite(expiresAt) || Date.now() > expiresAt) return false;
-  const expected = crypto.createHmac('sha256', SECRET)
+  const expected = crypto
+    .createHmac('sha256', SECRET)
     .update(`${key}.${expiresAt}`)
     .digest('hex');
   try {
@@ -51,16 +52,13 @@ export default async function handler(req, res) {
     return res.status(400).send(luaError('Missing script key.'));
   }
 
-  // 2. Browser detection (executor ko HTML nahi milega)
+  // 2. Browser detection (strict: only real browser navigation gets HTML)
   const isBrowserNav =
     browser === '1' ||
-    secFetchMode === 'navigate' ||
-    (accept.includes('text/html') &&
-      ua.includes('mozilla') &&
+    (secFetchMode === 'navigate' &&
+      accept.includes('text/html') &&
       !payload &&
-      !token &&
-      !ua.includes('roblox') &&
-      !ua.includes('wininet'));
+      !token);
 
   if (isBrowserNav) {
     const html = `<!DOCTYPE html>
@@ -97,7 +95,7 @@ export default async function handler(req, res) {
 
     if (!supabaseUrl || !supabaseKey) {
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      return res.status(500).send(luaError('Server configuration missing (Supabase env vars).'));
+      return res.status(500).send(luaError('Server config missing (Supabase env vars).'));
     }
 
     const supabase = createClient(supabaseUrl, supabaseKey);
@@ -129,7 +127,7 @@ export default async function handler(req, res) {
     if (payload === '1') {
       if (!verifyToken(key, token)) {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-        return res.status(403).send(luaError('Invalid or expired token. Please re-run loader.'));
+        return res.status(403).send(luaError('Invalid or expired token. Re-run loader.'));
       }
 
       const code =
@@ -141,7 +139,7 @@ export default async function handler(req, res) {
 
       if (!code || typeof code !== 'string' || !code.trim()) {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-        return res.status(404).send(luaError('Script code is empty in database.'));
+        return res.status(404).send(luaError('Script code is empty in database. Update script in dashboard.'));
       }
 
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
@@ -149,58 +147,97 @@ export default async function handler(req, res) {
       return res.status(200).send(code);
     }
 
-    // 7. Step 1: Return hardened Lua loader (NO false-positive dumper block)
-    const expiresAt = Date.now() + 60 * 1000;
+    // 7. Step 1: Return hardened Lua loader (Delta/mobile-safe with timeouts)
+    const expiresAt = Date.now() + 120 * 1000; // 120 sec validity for slow mobile networks
     const signedToken = signToken(key, expiresAt);
     const payloadUrl = `${apiBase}/api/raw?key=${encodeURIComponent(key)}&payload=1&token=${encodeURIComponent(signedToken)}`;
 
     const loader = `
--- Luarix hardened loader
+-- Luarix hardened loader (mobile/Delta safe)
 local _rawget = rawget
 local _pcall  = pcall
 local _type   = type
 local _tostr  = tostring
 local _g      = (getgenv and getgenv()) or (getfenv and getfenv()) or _G
 
--- loadstring/load check
 local _ls = _rawget(_G, "loadstring") or _rawget(_G, "load") or _rawget(_g, "loadstring") or _rawget(_g, "load")
 if _type(_ls) ~= "function" then
-  warn("[Luarix] loadstring/load is not available in this executor.")
+  warn("[Luarix] Executor loadstring/load missing.")
   return
 end
 
--- Fetch helper
-local function _fetch(url)
-  local ok0, res0 = _pcall(function()
-    if game.HttpGet then return game:HttpGet(url) end
-  end)
-  if ok0 and _type(res0) == "string" and #res0 > 0 then return res0 end
+-- Run function in spawned thread with timeout
+local function _runWithTimeout(fn, sec)
+  local out, done = nil, false
+  local spawnFn = (task and task.spawn) or spawn or function(f) f() end
+  local waitFn  = (task and task.wait) or wait or function(s) end
+  local clockFn = os.clock or tick
+  local t0 = clockFn()
 
-  local ok1, res1 = _pcall(function()
+  spawnFn(function()
+    local ok, res = _pcall(fn)
+    if ok then out = res end
+    done = true
+  end)
+
+  while not done and (clockFn() - t0) < sec do
+    waitFn(0.05)
+  end
+  return done, out
+end
+
+-- Multi-fallback HTTP fetch with timeout (Delta mobile ke liye zaroori)
+local function _fetch(url)
+  local timeoutSec = 8
+
+  -- 1) request / http_request (Delta mobile me sabse reliable)
+  local reqFn = (syn and syn.request) or (http and http.request) or http_request or request
+  if reqFn then
+    local done, res = _runWithTimeout(function()
+      local r = reqFn({ Url = url, Method = "GET", Timeout = timeoutSec })
+      if _type(r) == "table" and r.Body then return r.Body end
+      if _type(r) == "string" then return r end
+      return nil
+    end, timeoutSec)
+    if done and _type(res) == "string" and #res > 0 then
+      return res
+    end
+  end
+
+  -- 2) game:HttpGet (timeout ke saath)
+  if game and game.HttpGet then
+    local done, res = _runWithTimeout(function()
+      return game:HttpGet(url)
+    end, timeoutSec)
+    if done and _type(res) == "string" and #res > 0 then
+      return res
+    end
+  end
+
+  -- 3) HttpService:GetAsync
+  local ok3, res3 = _pcall(function()
     return game:GetService("HttpService"):GetAsync(url, true)
   end)
-  if ok1 and _type(res1) == "string" and #res1 > 0 then return res1 end
-
-  local req = (syn and syn.request) or (http and http.request) or http_request or request
-  if req then
-    local ok2, r = _pcall(req, { Url = url, Method = "GET" })
-    if ok2 and r and r.Body then return r.Body end
+  if ok3 and _type(res3) == "string" and #res3 > 0 then
+    return res3
   end
+
   return nil
 end
 
 local _body = _fetch(${JSON.stringify(payloadUrl)})
 
 if _type(_body) ~= "string" or #_body < 8 then
-  warn("[Luarix] Failed to fetch payload from server.")
+  warn("[Luarix] Failed to fetch payload (HTTP blocked or timed out).")
   return
 end
 
 if _body:find("<html") or _body:find("<!DOCTYPE") or _body:find("^{") then
-  warn("[Luarix] Server returned HTML/JSON instead of Lua payload.")
+  warn("[Luarix] Server returned HTML/JSON instead of Lua. Check deployment.")
   return
 end
 
+-- Server-side Lua error (e.g. Kill Switch / expired token / empty code)
 if _body:find("^%-%- Error") then
   local _efn = _ls(_body)
   if _efn then _pcall(_efn) end
