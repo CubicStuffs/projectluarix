@@ -1,8 +1,5 @@
 // api/loader.js
-// Yeh sirf helper hai — koi route nahi banata.
-// generateLoader() call karke Lua string user ko do.
-
-function generateLoader({ payloadId, token, apiBase }) {
+export function generateLoader({ payloadId, token, apiBase }) {
   const url = `${apiBase}/api/payload?id=${encodeURIComponent(payloadId)}`;
   return `
 -- hardened loader
@@ -19,7 +16,6 @@ local function _fetch(u, h)
     return game:GetService("HttpService"):GetAsync(u, true, h)
   end)
   if ok and _type(res) == "string" then return res end
-
   local req = (syn and syn.request) or (http and http.request) or http_request or request
   if req then
     local ok2, r = _pcall(req, { Url = u, Method = "GET", Headers = h })
@@ -44,5 +40,3 @@ if not _fn or _type(_fn) ~= "function" then return end
 _pcall(_fn)
 `.trim();
 }
-
-module.exports = { generateLoader };
