@@ -74,14 +74,23 @@ function isFreshTs(t) {
 
 // Fast DB fetch (avoids select('*') pulling 2MB when only lua_code needed)
 async function fetchScript(supabase, key) {
-  let res = await supabase
+  const { data, error } = await supabase
     .from('scripts')
-    .select('is_disabled, lua_code')
+    .select('*')
     .eq('id', key)
     .maybeSingle();
-  if (!res.error && res.data) {
-    if (res.data.lua_code) return { script: res.data, code: res.data.lua_code };
-  }
+
+  if (error || !data) return { script: null, code: '' };
+
+  const code =
+    data.lua_code ||
+    data.obfuscated_code ||
+    data.code ||
+    data.source_code ||
+    '';
+
+  return { script: data, code };
+}
 
   res = await supabase
     .from('scripts')
@@ -109,7 +118,7 @@ async function fetchScript(supabase, key) {
 }
 
 function buildStage1(apiBase, key) {
-  return `-- Luarix Stage 1 (Fixed)
+  return `-- Luarix Stage 1 (Mobile Fixed)
 local function _d(t,k)
   local o,s={},string.char
   local bx=(bit32 and bit32.bxor) or function(a,b)
@@ -128,133 +137,138 @@ local function _d(t,k)
   return table.concat(o)
 end
 
--- Safe Roblox runtime checks (bina string.dump ke, jo mobile executors block karte hain)
-if typeof ~= "function" then return end
-if typeof(game) ~= "Instance" then return end
-if typeof(workspace) ~= "Instance" then return end
-local _okP, _Players = pcall(function() return game:GetService("Players") end)
-if not _okP or typeof(_Players) ~= "Instance" then return end
-if not (game.PlaceId and type(game.PlaceId) == "number" and game.PlaceId > 0) then return end
-if not (game.JobId and type(game.JobId) == "string" and #game.JobId >= 8) then return end
-if type(identifyexecutor) ~= "function" then return end
-local _okE, _exec = pcall(identifyexecutor)
-if not _okE or type(_exec) ~= "string" or #_exec < 2 then return end
+local API = ${luaObf(apiBase)}
+local KEY = ${luaObf(key)}
 
 local _rawget = rawget
 local _pcall = pcall
 local _type = type
 local _tostr = tostring
-local _ls = _rawget(_G, "loadstring") or _rawget(_G, "load") or loadstring or load
-if _type(_ls) ~= "function" then
-  warn("[Luarix] loadstring missing")
-  return
-end
 
-local API = ${luaObf(apiBase)}
-local KEY = ${luaObf(key)}
-
-local function _fetch(url)
-  if game and game.HttpGet then
-    local ok, res = _pcall(function() return game:HttpGet(url) end)
-    if ok and _type(res) == "string" and #res > 0 then return res end
+local function _run()
+  -- 1) Live Roblox check (offline sandbox block, par mobile-safe)
+  if _type(typeof) ~= "function" or typeof(game) ~= "Instance" then
+    warn("[Luarix] Blocked: Invalid game instance.")
+    return
   end
-  local req = (syn and syn.request) or (http and http.request) or http_request or request
-  if req then
-    local ok, r = _pcall(req, { Url = url, Method = "GET" })
-    if ok and _type(r) == "table" and r.Body and #_tostr(r.Body) > 0 then return r.Body
-    elseif ok and _type(r) == "string" and #r > 0 then return r end
+  if not (game.PlaceId and _type(game.PlaceId) == "number" and game.PlaceId > 0) then
+    warn("[Luarix] Blocked: Invalid PlaceId.")
+    return
   end
-  local ok3, res3 = _pcall(function()
-    return game:GetService("HttpService"):GetAsync(url, true)
-  end)
-  if ok3 and _type(res3) == "string" and #res3 > 0 then return res3 end
-  return nil
-end
 
--- Safe fingerprint (no bit32.mul; uses bit32 lshift/bxor or pure Lua)
-local function _fp()
-  local place = _tostr(game.PlaceId)
-  local job = _tostr(game.JobId)
-  local hwid = ""
+  local _ls = _rawget(_G, "loadstring") or _rawget(_G, "load") or loadstring or load
+  if _type(_ls) ~= "function" then
+    warn("[Luarix] loadstring missing.")
+    return
+  end
+
+  local execName = "Unknown"
   _pcall(function()
-    if syn and syn.get_hwid then hwid = _tostr(syn.get_hwid())
-    elseif gethwid then hwid = _tostr(gethwid()) end
-  end)
-  local raw = _exec .. "|" .. place .. "|" .. job .. "|" .. hwid
-  local h = 2166136261
-  local bx = (bit32 and bit32.bxor) or function(a,b)
-    local r,p=0,1
-    while a>0 or b>0 do
-      local aa,bb=a%2,b%2
-      if aa~=bb then r=r+p end
-      a=math.floor(a/2) b=math.floor(b/2) p=p*2
+    if identifyexecutor then
+      local e = identifyexecutor()
+      if _type(e) == "string" and #e > 0 then execName = e end
+    elseif getexecutorname then
+      local e = getexecutorname()
+      if _type(e) == "string" and #e > 0 then execName = e end
     end
-    return r
+  end)
+
+  local function _fetch(url)
+    if game and game.HttpGet then
+      local ok, res = _pcall(function() return game:HttpGet(url) end)
+      if ok and _type(res) == "string" and #res > 0 then return res end
+    end
+    local req = (syn and syn.request) or (http and http.request) or http_request or request
+    if req then
+      local ok, r = _pcall(req, { Url = url, Method = "GET" })
+      if ok and _type(r) == "table" and r.Body and #_tostr(r.Body) > 0 then return r.Body
+      elseif ok and _type(r) == "string" and #r > 0 then return r end
+    end
+    local ok3, res3 = _pcall(function()
+      return game:GetService("HttpService"):GetAsync(url, true)
+    end)
+    if ok3 and _type(res3) == "string" and #res3 > 0 then return res3 end
+    return nil
   end
-  for i = 1, #raw do
-    h = bx(h, string.byte(raw, i))
-    -- 32-bit safe mix without bit32.mul:
-    h = bx(h, (h * 33 + i * 17) % 4294967296)
+
+  local function _fp()
+    local place = _tostr(game.PlaceId or "0")
+    local job = _tostr(game.JobId or "")
+    local hwid = ""
+    _pcall(function()
+      if syn and syn.get_hwid then hwid = _tostr(syn.get_hwid())
+      elseif gethwid then hwid = _tostr(gethwid()) end
+    end)
+    local raw = execName .. "|" .. place .. "|" .. job .. "|" .. hwid
+    local h = 2166136261
+    for i = 1, #raw do
+      h = (h * 33 + string.byte(raw, i)) % 4294967296
+    end
+    local hex = "0123456789abcdef"
+    local out = ""
+    for _ = 1, 16 do
+      local b = h % 16
+      out = string.sub(hex, b + 1, b + 1) .. out
+      h = math.floor(h / 16)
+    end
+    return out
   end
-  local hex = "0123456789abcdef"
-  local out = ""
-  for _ = 1, 16 do
-    local b = h % 16
-    out = string.sub(hex, b + 1, b + 1) .. out
-    h = math.floor(h / 16)
+
+  local fp = _fp()
+  local nonce = string.format("%x%x", math.random(100000, 999999), math.floor((tick() * 1000) % 0xFFFFFF))
+  local ts = _tostr(math.floor(os.time()))
+
+  local u0 = API .. "/api/raw?key=" .. KEY .. "&stage=chunk&chunk=0&fp=" .. fp .. "&nonce=" .. nonce .. "&t=" .. ts
+  local body = _fetch(u0)
+  if _type(body) ~= "string" or #body < 10 then
+    warn("[Luarix] Failed to fetch chunk 0 (HTTP blocked/timeout).")
+    return
   end
-  return out
-end
-
-local fp = _fp()
-local nonce = string.format("%x%x", math.random(100000, 999999), math.floor((tick() * 1000) % 0xFFFFFF))
-local ts = _tostr(math.floor(os.time()))
-
-local u0 = API .. "/api/raw?key=" .. KEY .. "&stage=chunk&chunk=0&fp=" .. fp .. "&nonce=" .. nonce .. "&t=" .. ts
-local body = _fetch(u0)
-if _type(body) ~= "string" or #body < 10 then
-  warn("[Luarix] Failed to fetch chunk 0 (HTTP blocked/timeout).")
-  return
-end
-if body:sub(1, 8) == "-- Error" then
-  local f = _ls(body); if f then _pcall(f) end
-  return
-end
-
-local tok = body:match("^%-%-TOKEN:([^\\n]+)")
-local _, ct, rest = body:match("^%-%-TOKEN:[^\\n]+\\n%-%-CHUNK:(%d+)/(%d+)\\n(.*)$")
-if not tok or not ct then
-  warn("[Luarix] Invalid chunk 0 header.")
-  return
-end
-
-local total = tonumber(ct)
-local parts = { rest or "" }
-for i = 1, total - 1 do
-  local url = API .. "/api/raw?key=" .. KEY .. "&stage=chunk&chunk=" .. i .. "&token=" .. tok .. "&fp=" .. fp
-  local b = _fetch(url)
-  if _type(b) ~= "string" or #b < 10 then
-    warn("[Luarix] Failed to fetch chunk " .. i)
-    break
+  if body:sub(1, 8) == "-- Error" then
+    local f = _ls(body); if f then _pcall(f) end
+    return
   end
-  local _, _, r = b:match("^%-%-CHUNK:(%d+)/(%d+)\\n(.*)$")
-  if r then parts[#parts + 1] = r end
+
+  local tok = body:match("^%-%-TOKEN:([^\\n]+)")
+  local _, ct, rest = body:match("^%-%-TOKEN:[^\\n]+\\n%-%-CHUNK:(%d+)/(%d+)\\n(.*)$")
+  if not tok or not ct then
+    warn("[Luarix] Invalid chunk 0 header.")
+    return
+  end
+
+  local total = tonumber(ct)
+  local parts = { rest or "" }
+  for i = 1, total - 1 do
+    local url = API .. "/api/raw?key=" .. KEY .. "&stage=chunk&chunk=" .. i .. "&token=" .. tok .. "&fp=" .. fp
+    local b = _fetch(url)
+    if _type(b) ~= "string" or #b < 10 then
+      warn("[Luarix] Failed to fetch chunk " .. i)
+      break
+    end
+    local _, _, r = b:match("^%-%-CHUNK:(%d+)/(%d+)\\n(.*)$")
+    if r then parts[#parts + 1] = r end
+  end
+
+  local code = table.concat(parts)
+  parts = nil
+  if _type(code) ~= "string" or code:sub(1, 8) ~= "--INTEG:" then
+    warn("[Luarix] Payload integrity header missing.")
+    return
+  end
+
+  local ok, fn = _pcall(_ls, code)
+  if not ok or _type(fn) ~= "function" then
+    warn("[Luarix] compile failed: " .. _tostr(fn))
+    return
+  end
+  local runOk, runErr = _pcall(fn)
+  if not runOk then warn("[Luarix] runtime error: " .. _tostr(runErr)) end
 end
 
-local code = table.concat(parts)
-parts = nil
-if _type(code) ~= "string" or code:sub(1, 8) ~= "--INTEG:" then
-  warn("[Luarix] Payload integrity header missing.")
-  return
+local _ok, _err = _pcall(_run)
+if not _ok then
+  warn("[Luarix] Loader fatal error: " .. tostring(_err))
 end
-
-local ok, fn = _pcall(_ls, code)
-if not ok or _type(fn) ~= "function" then
-  warn("[Luarix] compile failed: " .. _tostr(fn))
-  return
-end
-local runOk, runErr = _pcall(fn)
-if not runOk then warn("[Luarix] runtime error: " .. _tostr(runErr)) end
 `.trim();
 }
 
