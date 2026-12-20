@@ -9,6 +9,8 @@ const SECRET =
   process.env.SUPABASE_ANON_KEY ||
   'luarix_fallback_secret_key';
 
+const CHUNK_SIZE = 350000; // 350KB per chunk (safe for Vercel + mobile HttpGet)
+
 function signToken(key, expiresAt) {
   const data = `${key}.${expiresAt}`;
   const sig = crypto.createHmac('sha256', SECRET).update(data).digest('hex');
@@ -38,7 +40,7 @@ function luaError(msg) {
 }
 
 export default async function handler(req, res) {
-  const { key, payload, token, browser } = req.query;
+  const { key, payload, token, browser, chunk } = req.query;
 
   const ua = (req.headers['user-agent'] || '').toLowerCase();
   const secFetchMode = (req.headers['sec-fetch-mode'] || '').toLowerCase();
@@ -46,13 +48,12 @@ export default async function handler(req, res) {
   const host = req.headers.host || 'getluarix.vercel.app';
   const apiBase = `https://${host}`;
 
-  // 1. Missing key
   if (!key) {
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     return res.status(400).send(luaError('Missing script key.'));
   }
 
-  // 2. Strict browser detection (only real browser tab gets HTML)
+  // Strict browser detection
   const isBrowserNav =
     browser === '1' ||
     (secFetchMode === 'navigate' &&
@@ -85,7 +86,6 @@ export default async function handler(req, res) {
     return res.status(200).send(html);
   }
 
-  // 3. Supabase setup
   try {
     const supabaseUrl = process.env.SUPABASE_URL;
     const supabaseKey =
@@ -100,7 +100,6 @@ export default async function handler(req, res) {
 
     const supabase = createClient(supabaseUrl, supabaseKey);
 
-    // 4. Fetch script metadata
     const { data: script, error } = await supabase
       .from('scripts')
       .select('*')
@@ -117,13 +116,12 @@ export default async function handler(req, res) {
       return res.status(404).send(luaError('Script not found for key: ' + key));
     }
 
-    // 5. Kill Switch check
     if (script.is_disabled) {
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       return res.status(403).send(luaError('Script is Disabled by owner (Kill Switch ON).'));
     }
 
-    // 6. Payload delivery (Step 2)
+    // ===== Step 2: Payload delivery (Chunked) =====
     if (payload === '1') {
       if (!verifyToken(key, token)) {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
@@ -142,21 +140,36 @@ export default async function handler(req, res) {
         return res.status(404).send(luaError('Script code is empty in database. Update script in dashboard.'));
       }
 
+      const totalChunks = Math.max(1, Math.ceil(code.length / CHUNK_SIZE));
+      const chunkIdx = parseInt(chunk || '0', 10);
+
+      if (!Number.isFinite(chunkIdx) || chunkIdx < 0 || chunkIdx >= totalChunks) {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        return res.status(200).send('--EOF--');
+      }
+
+      const start = chunkIdx * CHUNK_SIZE;
+      const piece = code.slice(start, start + CHUNK_SIZE);
+
+      // Header tells loader: index/total + exact chunk body
+      const body = `--CHUNK:${chunkIdx + 1}/${totalChunks}\n${piece}`;
+
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       res.setHeader('Access-Control-Allow-Origin', '*');
-      return res.status(200).send(code);
+      return res.status(200).send(body);
     }
 
-    // 7. Step 1: Return hardened Lua loader (Delta/mobile safe)
-    const expiresAt = Date.now() + 300 * 1000; // 5 min validity
+    // ===== Step 1: Return hardened Lua loader =====
+    const expiresAt = Date.now() + 15 * 60 * 1000; // 15 minutes (multi-chunk safe)
     const signedToken = signToken(key, expiresAt);
 
     const bypassSecret = process.env.VERCEL_AUTOMATION_BYPASS_SECRET || '';
     const bypassParam = bypassSecret ? `&x-vercel-protection-bypass=${encodeURIComponent(bypassSecret)}` : '';
-    const payloadUrl = `${apiBase}/api/raw?key=${encodeURIComponent(key)}&payload=1&token=${encodeURIComponent(signedToken)}${bypassParam}`;
+
+    const payloadBase = `${apiBase}/api/raw?key=${encodeURIComponent(key)}&payload=1&token=${encodeURIComponent(signedToken)}${bypassParam}`;
 
     const loader = `
--- Luarix hardened loader (Delta/mobile safe)
+-- Luarix hardened loader (chunked + mobile safe)
 local _rawget = rawget
 local _pcall  = pcall
 local _type   = type
@@ -169,8 +182,8 @@ if _type(_ls) ~= "function" then
   return
 end
 
--- ===== Delta mobile HTTP timeout patch =====
-local HTTP_TIMEOUT = 6
+-- Delta mobile HTTP timeout patch
+local HTTP_TIMEOUT = 8
 local _httpFn = (syn and syn.request) or (http and http.request) or http_request or request
 if _httpFn then
   local function safeRequest(opts)
@@ -201,49 +214,78 @@ if _httpFn then
   if request then request = function(o) return safeRequest(o) end end
 end
 
--- ===== Fetch helper =====
 local function _fetch(url)
-  -- 1) game:HttpGet direct
+  -- 1) game:HttpGet (fast primary on Delta/Xeno)
   if game and game.HttpGet then
-    local ok, res = _pcall(function()
-      return game:HttpGet(url)
-    end)
+    local ok, res = _pcall(function() return game:HttpGet(url) end)
     if ok and _type(res) == "string" and #res > 0 then
       return res
     end
   end
-
-  -- 2) patched request / http_request
+  -- 2) patched request
   local reqFn = (syn and syn.request) or (http and http.request) or http_request or request
   if reqFn then
     local ok, r = _pcall(reqFn, { Url = url, Method = "GET" })
-    if ok and _type(r) == "table" then
-      if r.StatusCode and r.StatusCode ~= 200 and r.StatusCode ~= 0 then
-        warn("[Luarix] request HTTP " .. _tostr(r.StatusCode))
-      end
-      if r.Body and #_tostr(r.Body) > 0 then
-        return r.Body
-      end
+    if ok and _type(r) == "table" and r.Body and #_tostr(r.Body) > 0 then
+      return r.Body
     elseif ok and _type(r) == "string" and #r > 0 then
       return r
     end
   end
-
-  -- 3) HttpService:GetAsync
+  -- 3) HttpService
   local ok3, res3 = _pcall(function()
     return game:GetService("HttpService"):GetAsync(url, true)
   end)
   if ok3 and _type(res3) == "string" and #res3 > 0 then
     return res3
   end
-
   return nil
 end
 
-local _body = _fetch(${JSON.stringify(payloadUrl)})
+-- ===== Chunked payload fetch =====
+local parts = {}
+local totalChunks = nil
+local idx = 0
+local maxChunks = 200
+local baseUrl = ${JSON.stringify(payloadBase)}
+
+while idx < maxChunks do
+  local url = baseUrl .. "&chunk=" .. _tostr(idx)
+  local body = _fetch(url)
+  if _type(body) ~= "string" or #body == 0 or body == "--EOF--" then
+    break
+  end
+
+  -- Check server-side Lua error
+  if body:find("^%-%- Error") then
+    local _efn = _ls(body)
+    if _efn then _pcall(_efn) end
+    return
+  end
+
+  local cIdx, cTot, rest = body:match("^%-%-CHUNK:(%d+)/(%d+)\\n(.*)$")
+  if cIdx and cTot then
+    totalChunks = tonumber(cTot)
+    parts[#parts + 1] = rest or ""
+    idx = idx + 1
+    if totalChunks and idx >= totalChunks then break end
+  else
+    -- Fallback: non-chunked single response
+    parts[#parts + 1] = body
+    break
+  end
+end
+
+if #parts == 0 then
+  warn("[Luarix] Failed to fetch payload chunks (HTTP blocked or timed out).")
+  return
+end
+
+local _body = table.concat(parts)
+parts = nil
 
 if _type(_body) ~= "string" or #_body < 8 then
-  warn("[Luarix] Failed to fetch payload (HTTP blocked or timed out).")
+  warn("[Luarix] Empty payload after chunk concat.")
   return
 end
 
@@ -252,21 +294,19 @@ if _body:find("<html") or _body:find("<!DOCTYPE") or _body:find("^{") then
   return
 end
 
--- Server-side Lua error (Kill Switch / expired token / empty code)
 if _body:find("^%-%- Error") then
   local _efn = _ls(_body)
   if _efn then _pcall(_efn) end
   return
 end
 
--- ===== FIX: Correct pcall handling =====
 local _ok, _fn = _pcall(_ls, _body)
 if not _ok then
   warn("[Luarix] Payload compile failed: " .. _tostr(_fn))
   return
 end
 if _type(_fn) ~= "function" then
-  warn("[Luarix] Payload compile failed: compiled result is not a function.")
+  warn("[Luarix] Payload compile failed: not a function")
   return
 end
 
