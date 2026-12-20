@@ -1,6 +1,6 @@
 import { createClient } from '@supabase/supabase-js';
 import crypto from 'crypto';
-import { luarixNG } from '../lib/obfuscator.js';
+import { obfuscate } from '../lib/obfuscator.js';
 
 // Practical high limits
 const MAX_ORIGINAL_BYTES = 200 * 1024 * 1024;      // 200 MB
@@ -92,7 +92,7 @@ export default async function handler(req, res) {
         return res.status(400).json({ error: 'No original_code to obfuscate' });
       }
       try {
-        obfuscatedCode = luarixNG(originalCode, { maxSize: 210_000_000 });
+        obfuscatedCode = obfuscate(originalCode, { maxSize: 210_000_000 });
       } catch (err) {
         return res.status(422).json({ error: 'Obfuscation failed', detail: err.message });
       }
