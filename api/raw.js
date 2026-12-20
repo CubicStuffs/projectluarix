@@ -46,7 +46,6 @@ function luaError(msg) {
   return `-- Error\nwarn(${JSON.stringify('[Luarix] ' + msg)})\nreturn`;
 }
 
-// Lightweight string obfuscation (fast, hides URLs/keys from static scanners)
 function luaObf(str, k = 0x5A) {
   const bytes = [...Buffer.from(String(str), 'utf8')].map(
     (v, i) => v ^ k ^ ((i * 7) & 0xFF)
@@ -72,7 +71,6 @@ function isFreshTs(t) {
   return Number.isFinite(diff) && diff <= 120;
 }
 
-// Fast DB fetch (avoids select('*') pulling 2MB when only lua_code needed)
 async function fetchScript(supabase, key) {
   const { data, error } = await supabase
     .from('scripts')
@@ -90,31 +88,6 @@ async function fetchScript(supabase, key) {
     '';
 
   return { script: data, code };
-}
-
-  res = await supabase
-    .from('scripts')
-    .select('is_disabled, obfuscated_code')
-    .eq('id', key)
-    .maybeSingle();
-  if (!res.error && res.data && res.data.obfuscated_code) {
-    return { script: res.data, code: res.data.obfuscated_code };
-  }
-
-  res = await supabase
-    .from('scripts')
-    .select('is_disabled, code')
-    .eq('id', key)
-    .maybeSingle();
-  if (!res.error && res.data && res.data.code) {
-    return { script: res.data, code: res.data.code };
-  }
-
-  res = await supabase.from('scripts').select('*').eq('id', key).maybeSingle();
-  if (res.error || !res.data) return { script: null, code: '' };
-  const s = res.data;
-  const code = s.lua_code || s.obfuscated_code || s.code || s.source_code || '';
-  return { script: s, code };
 }
 
 function buildStage1(apiBase, key) {
@@ -146,7 +119,6 @@ local _type = type
 local _tostr = tostring
 
 local function _run()
-  -- 1) Live Roblox check (offline sandbox block, par mobile-safe)
   if _type(typeof) ~= "function" or typeof(game) ~= "Instance" then
     warn("[Luarix] Blocked: Invalid game instance.")
     return
@@ -272,7 +244,7 @@ end
 `.trim();
 }
 
-// api/raw.js — PART 2/2 (Part 1 ke neeche paste karo)
+// api/raw.js — PART 2/2
 export default async function handler(req, res) {
   const { key, stage, chunk, token, fp, nonce, t, browser } = req.query;
 
@@ -287,13 +259,11 @@ export default async function handler(req, res) {
     return res.status(400).send(luaError('Missing script key.'));
   }
 
-  // Scraper / Discord bot / Deobfuscator UA block
   if (isScraper(ua)) {
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     return res.status(403).send(luaError('Blocked: automated script fetching detected.'));
   }
 
-  // Browser landing page
   const isBrowserNav =
     browser === '1' ||
     (secFetchMode === 'navigate' && accept.includes('text/html') && !stage && !chunk);
@@ -318,9 +288,7 @@ export default async function handler(req, res) {
 
     const supabase = createClient(supabaseUrl, supabaseKey);
 
-    // ===== No stage: return lightweight Stage 1 Loader directly =====
     if (!stage) {
-      // Quick existence check without pulling full code
       const { data: meta, error } = await supabase
         .from('scripts')
         .select('is_disabled')
@@ -346,7 +314,6 @@ export default async function handler(req, res) {
       return res.status(200).send(loader);
     }
 
-    // ===== Chunk stage =====
     if (stage === 'chunk') {
       if (!isValidFp(fp)) {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
