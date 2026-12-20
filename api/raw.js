@@ -52,7 +52,7 @@ export default async function handler(req, res) {
     return res.status(400).send(luaError('Missing script key.'));
   }
 
-  // 2. Browser detection (strict: only real browser navigation gets HTML)
+  // 2. Strict browser detection (only real browser tab gets HTML)
   const isBrowserNav =
     browser === '1' ||
     (secFetchMode === 'navigate' &&
@@ -100,7 +100,7 @@ export default async function handler(req, res) {
 
     const supabase = createClient(supabaseUrl, supabaseKey);
 
-    // 4. Fetch script
+    // 4. Fetch script metadata
     const { data: script, error } = await supabase
       .from('scripts')
       .select('*')
@@ -147,8 +147,8 @@ export default async function handler(req, res) {
       return res.status(200).send(code);
     }
 
-    // 7. Step 1: Return hardened Lua loader (Delta/mobile-safe with timeouts)
-    const expiresAt = Date.now() + 120 * 1000; // 120 sec validity for slow mobile networks
+    // 7. Step 1: Return hardened Lua loader (mobile/Delta safe)
+    const expiresAt = Date.now() + 300 * 1000; // 5 min validity
     const signedToken = signToken(key, expiresAt);
     const payloadUrl = `${apiBase}/api/raw?key=${encodeURIComponent(key)}&payload=1&token=${encodeURIComponent(signedToken)}`;
 
@@ -166,13 +166,18 @@ if _type(_ls) ~= "function" then
   return
 end
 
--- Run function in spawned thread with timeout
+-- Timeout-safe runner (prevents Delta mobile hang)
 local function _runWithTimeout(fn, sec)
   local out, done = nil, false
-  local spawnFn = (task and task.spawn) or spawn or function(f) f() end
-  local waitFn  = (task and task.wait) or wait or function(s) end
+  local spawnFn = (task and task.spawn) or spawn
+  local waitFn  = (task and task.wait) or wait
   local clockFn = os.clock or tick
-  local t0 = clockFn()
+
+  if not spawnFn or not waitFn then
+    local ok, res = _pcall(fn)
+    if ok then return res end
+    return nil
+  end
 
   spawnFn(function()
     local ok, res = _pcall(fn)
@@ -180,41 +185,47 @@ local function _runWithTimeout(fn, sec)
     done = true
   end)
 
+  local t0 = clockFn()
   while not done and (clockFn() - t0) < sec do
-    waitFn(0.05)
+    waitFn(0.1)
   end
-  return done, out
+  return out
 end
 
--- Multi-fallback HTTP fetch with timeout (Delta mobile ke liye zaroori)
 local function _fetch(url)
-  local timeoutSec = 3
+  -- 1) game:HttpGet first (fast & reliable on Delta)
+  if game and game.HttpGet then
+    local res = _runWithTimeout(function()
+      return game:HttpGet(url)
+    end, 20)
+    if _type(res) == "string" and #res > 0 then
+      return res
+    end
+  end
 
-  -- 1) request / http_request (Delta mobile me sabse reliable)
+  -- 2) request / http_request (15s timeout)
   local reqFn = (syn and syn.request) or (http and http.request) or http_request or request
   if reqFn then
-    local done, res = _runWithTimeout(function()
-      local r = reqFn({ Url = url, Method = "GET", Timeout = timeoutSec })
-      if _type(r) == "table" and r.Body then return r.Body end
-      if _type(r) == "string" then return r end
+    local res = _runWithTimeout(function()
+      local r = reqFn({ Url = url, Method = "GET" })
+      if _type(r) == "table" then
+        if r.StatusCode and r.StatusCode ~= 200 then
+          warn("[Luarix] request HTTP " .. _tostr(r.StatusCode))
+        end
+        if r.Body and #_tostr(r.Body) > 0 then
+          return r.Body
+        end
+      elseif _type(r) == "string" and #r > 0 then
+        return r
+      end
       return nil
-    end, timeoutSec)
-    if done and _type(res) == "string" and #res > 0 then
+    end, 15)
+    if _type(res) == "string" and #res > 0 then
       return res
     end
   end
 
-  -- 2) game:HttpGet (timeout ke saath)
-  if game and game.HttpGet then
-    local done, res = _runWithTimeout(function()
-      return game:HttpGet(url)
-    end, timeoutSec)
-    if done and _type(res) == "string" and #res > 0 then
-      return res
-    end
-  end
-
-  -- 3) HttpService:GetAsync
+  -- 3) HttpService:GetAsync fallback
   local ok3, res3 = _pcall(function()
     return game:GetService("HttpService"):GetAsync(url, true)
   end)
@@ -237,7 +248,7 @@ if _body:find("<html") or _body:find("<!DOCTYPE") or _body:find("^{") then
   return
 end
 
--- Server-side Lua error (e.g. Kill Switch / expired token / empty code)
+-- Server-side Lua error (Kill Switch / expired token / empty code)
 if _body:find("^%-%- Error") then
   local _efn = _ls(_body)
   if _efn then _pcall(_efn) end
