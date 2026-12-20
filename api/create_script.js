@@ -8,7 +8,10 @@ export default async function handler(req, res) {
 
   try {
     const supabaseUrl = process.env.SUPABASE_URL;
-    const supabaseKey = process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
+    const supabaseKey =
+      process.env.SUPABASE_SERVICE_KEY ||
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.SUPABASE_ANON_KEY;
     if (!supabaseUrl || !supabaseKey) return res.status(500).json({ error: 'Supabase config missing' });
 
     const supabase = createClient(supabaseUrl, supabaseKey);
@@ -22,7 +25,7 @@ export default async function handler(req, res) {
     }
     if (!api_key) return res.status(401).json({ error: 'API key required' });
 
-    // Check free plan limit
+    // Free plan limit
     const { data: user } = await supabase.from('users').select('*').eq('api_key', api_key).maybeSingle();
     if (user && (user.plan || 'free') === 'free') {
       let used = user.obfuscations_used || 0;
@@ -37,7 +40,6 @@ export default async function handler(req, res) {
       await supabase.from('users').update({ obfuscations_used: used + 1 }).eq('api_key', api_key);
     }
 
-    // Always obfuscate on server if original_code is present
     let finalCode = obfuscated_code || '';
     if (rawCode) {
       try {
@@ -46,26 +48,28 @@ export default async function handler(req, res) {
         return res.status(422).json({ error: 'Obfuscation failed: ' + err.message });
       }
     }
+    if (!finalCode) return res.status(400).json({ error: 'No obfuscated code produced' });
 
-    if (!finalCode) return res.status(400).json({ error: 'No obfuscated code provided' });
-
-    const id = crypto.randomBytes(6).toString('hex');
-    const record = {
+    const id = crypto.randomBytes(16).toString('hex');
+    const baseRecord = {
       id,
       api_key,
       name,
       keyless: !!keyless,
       is_disabled: false,
-      obf_version: obf_version || 'v9.0',
-      original_code: rawCode || ''
+      obf_version: obf_version || 'v9.1',
+      original_code: rawCode || '',
     };
 
-    // Try lua_code first, fallback to obfuscated_code if DB column differs
     let inserted = null;
     let lastErr = null;
-    for (const col of ['lua_code', 'obfuscated_code']) {
-      const { data, error } = await supabase.from('scripts').insert({ ...record, [col]: finalCode }).select().single();
-      if (!error) { inserted = data; break; }
+    for (const col of ['lua_code', 'obfuscated_code', 'code']) {
+      const { data, error } = await supabase
+        .from('scripts')
+        .insert({ ...baseRecord, [col]: finalCode })
+        .select()
+        .single();
+      if (!error && data) { inserted = data; break; }
       lastErr = error;
     }
 
@@ -73,7 +77,7 @@ export default async function handler(req, res) {
       return res.status(500).json({ error: 'DB insert failed: ' + (lastErr?.message || 'unknown') });
     }
 
-    return res.status(200).json({ success: true, id: inserted.id });
+    return res.status(200).json({ success: true, id: inserted.id, size: finalCode.length });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Server error' });
   }
