@@ -52,7 +52,7 @@ export default async function handler(req, res) {
     return res.status(400).send(luaError('Missing script key.'));
   }
 
-  // 2. Strict browser detection (only real browser tab gets HTML)
+  // 2. Strict browser detection (sirf asli browser tab ko HTML milega)
   const isBrowserNav =
     browser === '1' ||
     (secFetchMode === 'navigate' &&
@@ -147,13 +147,16 @@ export default async function handler(req, res) {
       return res.status(200).send(code);
     }
 
-    // 7. Step 1: Return hardened Lua loader (mobile/Delta safe)
+    // 7. Step 1: Return hardened Lua loader (Delta/mobile safe)
     const expiresAt = Date.now() + 300 * 1000; // 5 min validity
     const signedToken = signToken(key, expiresAt);
-    const payloadUrl = `${apiBase}/api/raw?key=${encodeURIComponent(key)}&payload=1&token=${encodeURIComponent(signedToken)}`;
+
+    const bypassSecret = process.env.VERCEL_AUTOMATION_BYPASS_SECRET || '';
+    const bypassParam = bypassSecret ? `&x-vercel-protection-bypass=${encodeURIComponent(bypassSecret)}` : '';
+    const payloadUrl = `${apiBase}/api/raw?key=${encodeURIComponent(key)}&payload=1&token=${encodeURIComponent(signedToken)}${bypassParam}`;
 
     const loader = `
--- Luarix hardened loader (mobile/Delta safe)
+-- Luarix hardened loader (Delta/mobile safe)
 local _rawget = rawget
 local _pcall  = pcall
 local _type   = type
@@ -166,66 +169,67 @@ if _type(_ls) ~= "function" then
   return
 end
 
--- Timeout-safe runner (prevents Delta mobile hang)
-local function _runWithTimeout(fn, sec)
-  local out, done = nil, false
-  local spawnFn = (task and task.spawn) or spawn
-  local waitFn  = (task and task.wait) or wait
-  local clockFn = os.clock or tick
-
-  if not spawnFn or not waitFn then
-    local ok, res = _pcall(fn)
-    if ok then return res end
-    return nil
+-- ===== Delta mobile HTTP timeout patch =====
+local HTTP_TIMEOUT = 6
+local _httpFn = (syn and syn.request) or (http and http.request) or http_request or request
+if _httpFn then
+  local function safeRequest(opts)
+    local result, finished = nil, false
+    local spawnFn = (task and task.spawn) or spawn
+    local waitFn  = (task and task.wait) or wait
+    local clockFn = os.clock or tick
+    if not spawnFn or not waitFn then
+      local ok, res = _pcall(_httpFn, opts)
+      if ok then return res end
+      return nil
+    end
+    spawnFn(function()
+      local ok, res = _pcall(_httpFn, opts)
+      if ok then result = res end
+      finished = true
+    end)
+    local t0 = clockFn()
+    while not finished and (clockFn() - t0) < HTTP_TIMEOUT do
+      waitFn(0.1)
+    end
+    if not finished then return { StatusCode = 0, Body = "" } end
+    return result
   end
-
-  spawnFn(function()
-    local ok, res = _pcall(fn)
-    if ok then out = res end
-    done = true
-  end)
-
-  local t0 = clockFn()
-  while not done and (clockFn() - t0) < sec do
-    waitFn(0.1)
-  end
-  return out
+  if syn and syn.request then syn.request = function(o) return safeRequest(o) end end
+  if http and http.request then http.request = function(o) return safeRequest(o) end end
+  if http_request then http_request = function(o) return safeRequest(o) end end
+  if request then request = function(o) return safeRequest(o) end end
 end
 
+-- ===== Fetch helper =====
 local function _fetch(url)
-  -- 1) game:HttpGet first (fast & reliable on Delta)
+  -- 1) game:HttpGet direct (sabse reliable kyunki pehla loader bhi isi se aaya)
   if game and game.HttpGet then
-    local res = _runWithTimeout(function()
+    local ok, res = _pcall(function()
       return game:HttpGet(url)
-    end, 20)
-    if _type(res) == "string" and #res > 0 then
+    end)
+    if ok and _type(res) == "string" and #res > 0 then
       return res
     end
   end
 
-  -- 2) request / http_request (15s timeout)
+  -- 2) patched request / http_request
   local reqFn = (syn and syn.request) or (http and http.request) or http_request or request
   if reqFn then
-    local res = _runWithTimeout(function()
-      local r = reqFn({ Url = url, Method = "GET" })
-      if _type(r) == "table" then
-        if r.StatusCode and r.StatusCode ~= 200 then
-          warn("[Luarix] request HTTP " .. _tostr(r.StatusCode))
-        end
-        if r.Body and #_tostr(r.Body) > 0 then
-          return r.Body
-        end
-      elseif _type(r) == "string" and #r > 0 then
-        return r
+    local ok, r = _pcall(reqFn, { Url = url, Method = "GET" })
+    if ok and _type(r) == "table" then
+      if r.StatusCode and r.StatusCode ~= 200 and r.StatusCode ~= 0 then
+        warn("[Luarix] request HTTP " .. _tostr(r.StatusCode))
       end
-      return nil
-    end, 15)
-    if _type(res) == "string" and #res > 0 then
-      return res
+      if r.Body and #_tostr(r.Body) > 0 then
+        return r.Body
+      end
+    elseif ok and _type(r) == "string" and #r > 0 then
+      return r
     end
   end
 
-  -- 3) HttpService:GetAsync fallback
+  -- 3) HttpService:GetAsync
   local ok3, res3 = _pcall(function()
     return game:GetService("HttpService"):GetAsync(url, true)
   end)
