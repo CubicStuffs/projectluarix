@@ -52,7 +52,7 @@ export default async function handler(req, res) {
     return res.status(400).send(luaError('Missing script key.'));
   }
 
-  // 2. Strict browser detection (sirf asli browser tab ko HTML milega)
+  // 2. Strict browser detection (only real browser tab gets HTML)
   const isBrowserNav =
     browser === '1' ||
     (secFetchMode === 'navigate' &&
@@ -203,7 +203,7 @@ end
 
 -- ===== Fetch helper =====
 local function _fetch(url)
-  -- 1) game:HttpGet direct (sabse reliable kyunki pehla loader bhi isi se aaya)
+  -- 1) game:HttpGet direct
   if game and game.HttpGet then
     local ok, res = _pcall(function()
       return game:HttpGet(url)
@@ -259,15 +259,20 @@ if _body:find("^%-%- Error") then
   return
 end
 
-local _fn, _err = _pcall(_ls, _body)
-if not _fn or _type(_fn) ~= "function" then
-  warn("[Luarix] Payload compile failed: " .. _tostr(_err))
+-- ===== FIX: Correct pcall handling =====
+local _ok, _fn = _pcall(_ls, _body)
+if not _ok then
+  warn("[Luarix] Payload compile failed: " .. _tostr(_fn))
+  return
+end
+if _type(_fn) ~= "function" then
+  warn("[Luarix] Payload compile failed: compiled result is not a function.")
   return
 end
 
-local _ok, _runerr = _pcall(_fn)
-if not _ok then
-  warn("[Luarix] Runtime error: " .. _tostr(_runerr))
+local _runOk, _runErr = _pcall(_fn)
+if not _runOk then
+  warn("[Luarix] Runtime error: " .. _tostr(_runErr))
 end
 `.trim();
 
