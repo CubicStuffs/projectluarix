@@ -1,6 +1,6 @@
 // api/loader.js
 export function generateLoader({ payloadId, token, apiBase }) {
-  const url = `${apiBase}/api/payload?id=${encodeURIComponent(payloadId)}`;
+  const url = `${apiBase}/api/raw?key=${encodeURIComponent(payloadId)}&payload=1&token=${encodeURIComponent(token)}`;
   return `
 -- hardened loader
 local _rawget = rawget
@@ -25,8 +25,7 @@ local function _fetch(u, h)
 end
 
 local _body = _fetch("${url}", {
-  ["X-Token"] = "${token}",
-  ["X-Exec"]  = _tostr((identifyexecutor and identifyexecutor()) or "unknown"),
+  ["X-Exec"] = _tostr((identifyexecutor and identifyexecutor()) or "unknown"),
 })
 
 if _type(_body) ~= "string" or #_body < 32 then return end
