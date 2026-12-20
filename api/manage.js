@@ -27,13 +27,12 @@ export default async function handler(req, res) {
         ? (() => { try { return JSON.parse(req.body); } catch { return {}; } })()
         : (req.body || {});
 
-    // ========== GET STATS (lightweight - no code fetched) ==========
+    // ========== GET STATS ==========
     if (action === 'get_stats') {
       const { data: scripts } = await supabase
         .from('scripts')
         .select('executions')
         .eq('api_key', api_key);
-
       const list = scripts || [];
       let totalExecutions = 0;
       list.forEach(s => { totalExecutions += s.executions || 0; });
@@ -45,15 +44,12 @@ export default async function handler(req, res) {
           .eq('api_key', api_key);
         (keys || []).forEach(k => { totalExecutions += k.executions || 0; });
       }
-
       return res.status(200).json({ totalExecutions, totalProjects: list.length });
     }
 
     // ========== GET CHART DATA ==========
     if (action === 'get_chart_data') {
-      const labels = [];
-      const executions = [];
-      const keys = [];
+      const labels = [], executions = [], keys = [];
       for (let i = 6; i >= 0; i--) {
         const d = new Date();
         d.setDate(d.getDate() - i);
@@ -64,7 +60,7 @@ export default async function handler(req, res) {
       return res.status(200).json({ labels, executions, keys });
     }
 
-    // ========== GET KEYS & SCRIPTS (lightweight - no lua_code!) ==========
+    // ========== GET KEYS & SCRIPTS (lightweight) ==========
     if (action === 'get_keys') {
       const { data: scripts } = await supabase
         .from('scripts')
@@ -80,25 +76,33 @@ export default async function handler(req, res) {
       return res.status(200).json({ scripts: scripts || [], keys: keys || [] });
     }
 
-    // ========== GET SCRIPT DETAILS (fetch code only when modal opens) ==========
+    // ========== GET SCRIPT DETAILS (robust) ==========
     if (action === 'get_script_details') {
       const { data: s, error } = await supabase
         .from('scripts')
-        .select('id, lua_code, obfuscated_code, code, original_code, source_code')
+        .select('*')
         .eq('id', script_id)
         .eq('api_key', api_key)
-        .single();
+        .maybeSingle();
 
       if (error || !s) return res.status(404).json({ error: 'Script not found' });
-      const code = s.lua_code || s.obfuscated_code || s.code || '';
-      const orig = s.original_code || s.source_code || '';
+
+      const code = (s.lua_code && String(s.lua_code).trim()) ||
+                   (s.obfuscated_code && String(s.obfuscated_code).trim()) ||
+                   (s.code && String(s.code).trim()) ||
+                   (s.obfuscated_lua && String(s.obfuscated_lua).trim()) ||
+                   '';
+      const orig = (s.original_code && String(s.original_code).trim()) ||
+                   (s.source_code && String(s.source_code).trim()) ||
+                   '';
+
       return res.status(200).json({ code, original_code: orig });
     }
 
     // ========== UPDATE SCRIPT CODE ==========
     if (action === 'update_script_code' && req.method === 'POST') {
       const originalCode = body.original_code;
-      const obfVersion = body.obf_version || 'v9.0';
+      const obfVersion = body.obf_version || 'v9.1';
 
       if (!originalCode || !originalCode.trim()) {
         return res.status(400).json({ error: 'No original_code provided' });
@@ -111,27 +115,29 @@ export default async function handler(req, res) {
         return res.status(422).json({ error: 'Obfuscation failed: ' + err.message });
       }
 
-      const updatePayload = {
-        original_code: originalCode,
-        obf_version: obfVersion
-      };
-
+      const baseUpdate = { original_code: originalCode, obf_version: obfVersion };
       let updated = false;
       let lastErr = null;
-      for (const col of ['lua_code', 'obfuscated_code']) {
-        const { error } = await supabase
+
+      for (const col of ['lua_code', 'obfuscated_code', 'code']) {
+        const { data: rows, error } = await supabase
           .from('scripts')
-          .update({ ...updatePayload, [col]: finalObf })
+          .update({ ...baseUpdate, [col]: finalObf })
           .eq('id', script_id)
-          .eq('api_key', api_key);
-        if (!error) { updated = true; break; }
-        lastErr = error;
+          .eq('api_key', api_key)
+          .select('id');
+
+        if (!error && rows && rows.length > 0) {
+          updated = true;
+          break;
+        }
+        lastErr = error || new Error(`column ${col} failed`);
       }
 
       if (!updated) {
-        return res.status(500).json({ error: 'Update failed: ' + (lastErr?.message || 'unknown') });
+        return res.status(500).json({ error: 'DB update failed: ' + (lastErr?.message || 'no rows changed') });
       }
-      return res.status(200).json({ success: true });
+      return res.status(200).json({ success: true, size: finalObf.length });
     }
 
     // ========== DELETE SCRIPT ==========
