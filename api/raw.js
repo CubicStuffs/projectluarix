@@ -9,7 +9,7 @@ const SECRET =
   process.env.SUPABASE_ANON_KEY ||
   'luarix_fallback_secret_key';
 
-const CHUNK_SIZE = 350000; // 350KB per chunk (safe for Vercel + mobile HttpGet)
+const CHUNK_SIZE = 350000;
 
 function signToken(key, expiresAt) {
   const data = `${key}.${expiresAt}`;
@@ -24,10 +24,7 @@ function verifyToken(key, token) {
   const expiresAt = parseInt(parts[0], 10);
   const sig = parts[1];
   if (!Number.isFinite(expiresAt) || Date.now() > expiresAt) return false;
-  const expected = crypto
-    .createHmac('sha256', SECRET)
-    .update(`${key}.${expiresAt}`)
-    .digest('hex');
+  const expected = crypto.createHmac('sha256', SECRET).update(`${key}.${expiresAt}`).digest('hex');
   try {
     return crypto.timingSafeEqual(Buffer.from(sig, 'hex'), Buffer.from(expected, 'hex'));
   } catch {
@@ -53,35 +50,12 @@ export default async function handler(req, res) {
     return res.status(400).send(luaError('Missing script key.'));
   }
 
-  // Strict browser detection
   const isBrowserNav =
     browser === '1' ||
-    (secFetchMode === 'navigate' &&
-      accept.includes('text/html') &&
-      !payload &&
-      !token);
+    (secFetchMode === 'navigate' && accept.includes('text/html') && !payload && !token);
 
   if (isBrowserNav) {
-    const html = `<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Luarix | Secure Loader</title>
-  <style>
-    body { background:#0a0a0a; color:#fff; font-family:monospace; padding:2rem; }
-    pre { background:#1a1a1a; padding:1rem; border-radius:6px; overflow-x:auto; color:#00ff88; }
-    h1 { color:#00ff88; }
-    .note { color:#888; margin-top:1.5rem; font-size:0.85rem; }
-  </style>
-</head>
-<body>
-  <h1>Luarix | Secure Loader</h1>
-  <p>Copy the code below and paste it in your executor:</p>
-  <pre>loadstring(game:HttpGet("${apiBase}/api/raw?key=${encodeURIComponent(key)}"))()</pre>
-  <p class="note">Protected By Luarix</p>
-</body>
-</html>`;
+    const html = `<!DOCTYPE html><html><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width, initial-scale=1.0"/><title>Luarix | Secure Loader</title><style>body{background:#0a0a0a;color:#fff;font-family:monospace;padding:2rem}pre{background:#1a1a1a;padding:1rem;border-radius:6px;overflow-x:auto;color:#00ff88}h1{color:#00ff88}.note{color:#888;margin-top:1.5rem;font-size:0.85rem}</style></head><body><h1>Luarix | Secure Loader</h1><p>Copy the code below and paste it in your executor:</p><pre>loadstring(game:HttpGet("${apiBase}/api/raw?key=${encodeURIComponent(key)}"))()</pre><p class="note">Protected By Luarix</p></body></html>`;
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     return res.status(200).send(html);
   }
@@ -110,18 +84,16 @@ export default async function handler(req, res) {
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       return res.status(500).send(luaError('Database error: ' + (error.message || 'unknown')));
     }
-
     if (!script) {
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       return res.status(404).send(luaError('Script not found for key: ' + key));
     }
-
     if (script.is_disabled) {
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       return res.status(403).send(luaError('Script is Disabled by owner (Kill Switch ON).'));
     }
 
-    // ===== Step 2: Payload delivery (Chunked) =====
+    // Step 2: Payload chunks
     if (payload === '1') {
       if (!verifyToken(key, token)) {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
@@ -150,8 +122,6 @@ export default async function handler(req, res) {
 
       const start = chunkIdx * CHUNK_SIZE;
       const piece = code.slice(start, start + CHUNK_SIZE);
-
-      // Header tells loader: index/total + exact chunk body
       const body = `--CHUNK:${chunkIdx + 1}/${totalChunks}\n${piece}`;
 
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
@@ -159,13 +129,11 @@ export default async function handler(req, res) {
       return res.status(200).send(body);
     }
 
-    // ===== Step 1: Return hardened Lua loader =====
-    const expiresAt = Date.now() + 15 * 60 * 1000; // 15 minutes (multi-chunk safe)
+    // Step 1: Loader
+    const expiresAt = Date.now() + 15 * 60 * 1000;
     const signedToken = signToken(key, expiresAt);
-
     const bypassSecret = process.env.VERCEL_AUTOMATION_BYPASS_SECRET || '';
     const bypassParam = bypassSecret ? `&x-vercel-protection-bypass=${encodeURIComponent(bypassSecret)}` : '';
-
     const payloadBase = `${apiBase}/api/raw?key=${encodeURIComponent(key)}&payload=1&token=${encodeURIComponent(signedToken)}${bypassParam}`;
 
     const loader = `
@@ -182,7 +150,6 @@ if _type(_ls) ~= "function" then
   return
 end
 
--- Delta mobile HTTP timeout patch
 local HTTP_TIMEOUT = 8
 local _httpFn = (syn and syn.request) or (http and http.request) or http_request or request
 if _httpFn then
@@ -215,34 +182,23 @@ if _httpFn then
 end
 
 local function _fetch(url)
-  -- 1) game:HttpGet (fast primary on Delta/Xeno)
   if game and game.HttpGet then
     local ok, res = _pcall(function() return game:HttpGet(url) end)
-    if ok and _type(res) == "string" and #res > 0 then
-      return res
-    end
+    if ok and _type(res) == "string" and #res > 0 then return res end
   end
-  -- 2) patched request
   local reqFn = (syn and syn.request) or (http and http.request) or http_request or request
   if reqFn then
     local ok, r = _pcall(reqFn, { Url = url, Method = "GET" })
-    if ok and _type(r) == "table" and r.Body and #_tostr(r.Body) > 0 then
-      return r.Body
-    elseif ok and _type(r) == "string" and #r > 0 then
-      return r
-    end
+    if ok and _type(r) == "table" and r.Body and #_tostr(r.Body) > 0 then return r.Body
+    elseif ok and _type(r) == "string" and #r > 0 then return r end
   end
-  -- 3) HttpService
   local ok3, res3 = _pcall(function()
     return game:GetService("HttpService"):GetAsync(url, true)
   end)
-  if ok3 and _type(res3) == "string" and #res3 > 0 then
-    return res3
-  end
+  if ok3 and _type(res3) == "string" and #res3 > 0 then return res3 end
   return nil
 end
 
--- ===== Chunked payload fetch =====
 local parts = {}
 local totalChunks = nil
 local idx = 0
@@ -252,11 +208,8 @@ local baseUrl = ${JSON.stringify(payloadBase)}
 while idx < maxChunks do
   local url = baseUrl .. "&chunk=" .. _tostr(idx)
   local body = _fetch(url)
-  if _type(body) ~= "string" or #body == 0 or body == "--EOF--" then
-    break
-  end
+  if _type(body) ~= "string" or #body == 0 or body == "--EOF--" then break end
 
-  -- Check server-side Lua error
   if body:find("^%-%- Error") then
     local _efn = _ls(body)
     if _efn then _pcall(_efn) end
@@ -270,7 +223,6 @@ while idx < maxChunks do
     idx = idx + 1
     if totalChunks and idx >= totalChunks then break end
   else
-    -- Fallback: non-chunked single response
     parts[#parts + 1] = body
     break
   end
