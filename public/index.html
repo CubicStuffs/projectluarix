@@ -366,21 +366,6 @@
     <div class="pricing-grid">
       
       <div class="price-card">
-        <h3>Free</h3>
-        <p class="desc">Try out Luarix with basic features and 20 obfuscations per week.</p>
-        <div class="price-amount">$0<span>/month</span></div>
-        <ul class="price-features">
-          <li>20 Obfuscations / week</li>
-          <li>Standard Loaders</li>
-          <li>Discord Bot Integration</li>
-          <li>Unlimited Scripts</li>
-          <li class="faded">Ad system (rewards)</li>
-          <li class="faded">Keyless (FFA) mode</li>
-        </ul>
-        <button class="btn-buy" onclick="openSignup()">Sign up Free</button>
-      </div>
-
-      <div class="price-card">
         <h3>Basic</h3>
         <p class="desc">If you just started developing scripts, this plan is ideal for you.</p>
         <div class="price-amount">$5<span>/month</span></div>
@@ -506,7 +491,7 @@
       </ul>
       <h2 id="faq">Frequently Asked Questions (F.A.Q)</h2>
       <h3>How do I get an API Key?</h3>
-      <p>Log into the Dashboard. A free API key is automatically generated for you. If you want more limits, you can purchase a Basic or Premium plan.</p>
+      <p>Luarix is a <strong>Paid-Only</strong> service. Purchase a Basic, Premium, or Pro plan from our Discord store, then paste your Paid Invite Key in the Signup modal to create your account and receive your API key.</p>
       <h3>My script says "HWID Mismatch". What do I do?</h3>
       <p>This means your key is locked to a different device. Go to the Discord panel and click the <strong>Reset HWID</strong> button, or go to the Dashboard > Manage Keys and click <strong>Reset HWID</strong>, then run the script again.</p>
       <h3>Why is my script saying "Script Disabled"?</h3>
@@ -754,9 +739,9 @@
     <label>Discord ID</label>
     <input type="text" id="signup-discord" placeholder="Discord ID" />
 
-    <label>Invite Code (Optional)</label>
-    <input type="text" id="signup-invite" placeholder="Paste your Paid Key here" />
-    <p style="font-size: 0.75rem; color: var(--text-muted); margin-top: -0.5rem; margin-bottom: 1rem;">Leave blank to get a Free Plan API Key</p>
+    <label>Paid Invite Key (Required)</label>
+    <input type="text" id="signup-invite" placeholder="Paste your Paid Key here" required />
+    <p style="font-size: 0.75rem; color: var(--gold); margin-top: -0.5rem; margin-bottom: 1rem;">* Free plan discontinued. A valid Paid Invite Key is required to register.</p>
 
     <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 1.5rem;">
       <input type="checkbox" id="signup-tos" style="width: auto; margin: 0;" />
@@ -790,7 +775,7 @@
 </div>
 
 <script>
-const CURRENT_OBF_VERSION = "v9.0";
+const CURRENT_OBF_VERSION = "v9.1";
 
 // ====================== BAAKI UI LOGIC ======================
 let currentAuth = null, tempDiscordData = null, allProjects = [];
@@ -895,6 +880,7 @@ async function handleSignup() {
     const turnstileResponse = document.querySelector('[name="cf-turnstile-response"]')?.value;
     if (!turnstileResponse) return showToast("Please complete the security check.");
     if (!email || !discord_id) return showToast("Email and Discord ID are required.");
+    if (!paid_key) return showToast("Paid Invite Key is required. Free mode is disabled.");
     if (!tos) return showToast("You must agree to the Terms of Service.");
     const btn = document.querySelector('#signup-modal .btn-gold');
     btn.textContent = "Registering..."; btn.disabled = true;
@@ -915,33 +901,50 @@ async function handleSignup() {
 const urlParams = new URLSearchParams(window.location.search);
 if (urlParams.has('discord_error')) { window.history.replaceState({}, document.title, "/"); showToast("Discord authentication failed."); }
 if (urlParams.has('discord_auth')) {
-    try { tempDiscordData = JSON.parse(urlParams.get('discord_auth')); window.history.replaceState({}, document.title, "/"); document.getElementById('dc-welcome-name').textContent = tempDiscordData.discord_tag; document.getElementById('discord-link-modal').classList.add('show'); } 
+    try { tempDiscordData = JSON.parse(urlParams.get('discord_auth')); window.history.replaceState({}, document.title, "/"); const el = document.getElementById('dc-welcome-name'); if (el) el.textContent = tempDiscordData.discord_tag; const m = document.getElementById('discord-link-modal'); if (m) m.classList.add('show'); } 
     catch (err) { window.history.replaceState({}, document.title, "/"); showToast("Authentication error."); }
 }
 
 function loadDashboard() {
     if (!currentAuth) { const saved = localStorage.getItem('luarix_auth'); if (saved) currentAuth = JSON.parse(saved); else return showView('landing'); }
-    showView('dashboard');
-    document.getElementById('user-email-display').textContent = currentAuth.email;
-    document.getElementById('user-api-key').textContent = currentAuth.api_key;
-    if (currentAuth.discord_id) document.getElementById('user-discord-display').innerHTML = `• <span style="color: var(--discord); font-weight:bold;">${currentAuth.discord_id}</span>`;
+    
     let plan = currentAuth.plan;
+    const key = currentAuth.api_key || "";
     if (!plan) {
-        if (currentAuth.api_key.startsWith('LXR-BASIC-')) plan = 'basic';
-        else if (currentAuth.api_key.startsWith('LXR-PREMIUM-')) plan = 'premium';
-        else if (currentAuth.api_key.startsWith('LXR-PRO-')) plan = 'pro'; 
-        else if (currentAuth.api_key.startsWith('LXR-ADMIN-') || currentAuth.api_key === 'ADMIN') plan = 'admin';
+        if (key.startsWith('LXR-BASIC-')) plan = 'basic';
+        else if (key.startsWith('LXR-PREMIUM-')) plan = 'premium';
+        else if (key.startsWith('LXR-PRO-')) plan = 'pro'; 
+        else if (key.startsWith('LXR-ADMIN-') || key === 'ADMIN') plan = 'admin';
         else plan = 'free';
     }
+
+    if (plan === 'free' && !key.startsWith('LXR-ADMIN-')) {
+        localStorage.removeItem('luarix_auth');
+        currentAuth = null;
+        showView('landing');
+        showToast("Free plan is discontinued. Please purchase a paid invite key.");
+        return;
+    }
+
+    currentAuth.plan = plan;
+    showView('dashboard');
+    document.getElementById('user-email-display').textContent = currentAuth.email || '';
+    document.getElementById('user-api-key').textContent = currentAuth.api_key || '';
+    if (currentAuth.discord_id) document.getElementById('user-discord-display').innerHTML = `• <span style="color: var(--discord); font-weight:bold;">${currentAuth.discord_id}</span>`;
+    
     document.getElementById('tab-admin-keys').style.display = plan === 'admin' ? 'flex' : 'none';
+    
     fetch('/api/manage?action=get_stats&api_key=' + currentAuth.api_key).then(r => r.json()).then(data => {
+        if (data.error) { showToast(data.error); return; }
         document.getElementById('stat-executions').innerHTML = `${data.totalExecutions || 0} <span style="font-size:1rem; color:var(--success);">↑</span>`;
         document.getElementById('stat-projects').textContent = data.totalProjects || 0;
     });
     fetch('/api/manage?action=get_chart_data&api_key=' + currentAuth.api_key).then(r => r.json()).then(data => {
+        if (data.error) return;
         window.chartData = data; renderChart('execChart');
     });
     fetch('/api/manage?action=get_keys&api_key=' + currentAuth.api_key).then(r => r.json()).then(data => {
+        if (data.error) { showToast(data.error); return; }
         allProjects = data.scripts || []; 
         renderProjects(allProjects);
         checkForUpdates();
