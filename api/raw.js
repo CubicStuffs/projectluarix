@@ -1,6 +1,7 @@
-// api/raw.js — PART 1/2
+// api/raw.js
 import crypto from 'crypto';
 import { createClient } from '@supabase/supabase-js';
+import { luarixNG } from '../lib/obfuscator.js';
 
 const SECRET =
   process.env.LUARIX_SECRET ||
@@ -10,10 +11,44 @@ const SECRET =
   'luarix_fallback_secret_key';
 
 const CHUNK_SIZE = 850000;
-const TOKEN_TTL_MS = 300000;
+const TOKEN_TTL_MS = 300000; // 5 min
 
 const SCRAPER_UA =
   /(discord|synct?rypt|devirtual|luraph|curl\/|wget\/|python|aiohttp|httpx|requests\/|urllib|node-fetch|node\.js|undici|axios|postman|insomnia|go-http-client|libwww|scrapy|headless|phantom|selenium|puppeteer|playwright)/i;
+
+function isScraper(ua) {
+  return SCRAPER_UA.test((ua || '').toLowerCase());
+}
+
+function isPaidOwner(owner) {
+  if (!owner) return false;
+  const plan = (owner.plan || '').toLowerCase();
+  const key = owner.api_key || '';
+  if (plan === 'admin' || key.startsWith('LXR-ADMIN-')) return true;
+  if (['basic', 'premium', 'pro'].includes(plan)) return true;
+  if (
+    key.startsWith('LXR-BASIC-') ||
+    key.startsWith('LXR-PREMIUM-') ||
+    key.startsWith('LXR-PRO-')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isValidFp(fp) {
+  return typeof fp === 'string' && /^[0-9a-f]{16}$/.test(fp);
+}
+
+function isValidNonce(n) {
+  return typeof n === 'string' && /^[0-9a-f]{6,32}$/i.test(n);
+}
+
+function isFreshTs(t) {
+  if (!t) return true;
+  const diff = Math.abs(Math.floor(Date.now() / 1000) - parseInt(t, 10));
+  return Number.isFinite(diff) && diff <= 120;
+}
 
 function signToken(key, exp, fp, nonce) {
   const sig = crypto
@@ -36,7 +71,10 @@ function verifyToken(key, token, fp) {
     .update(`${key}.${exp}.${fp}.${nonce}`)
     .digest('hex');
   try {
-    return crypto.timingSafeEqual(Buffer.from(sig, 'hex'), Buffer.from(expected, 'hex'));
+    return crypto.timingSafeEqual(
+      Buffer.from(sig, 'hex'),
+      Buffer.from(expected, 'hex')
+    );
   } catch {
     return sig === expected;
   }
@@ -53,32 +91,39 @@ function luaObf(str, k = 0x5A) {
   return `_d({${bytes.join(',')}},${k})`;
 }
 
-function isScraper(ua) {
-  return SCRAPER_UA.test((ua || '').toLowerCase());
+async function getSupabase() {
+  const url = process.env.SUPABASE_URL;
+  const key =
+    process.env.SUPABASE_SERVICE_KEY ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_ANON_KEY;
+  if (!url || !key) return null;
+  return createClient(url, key);
 }
 
-function isValidFp(fp) {
-  return typeof fp === 'string' && /^[0-9a-f]{16}$/.test(fp);
+async function getMeta(supabase, key) {
+  const { data, error } = await supabase
+    .from('scripts')
+    .select('is_disabled, api_key')
+    .eq('id', key)
+    .maybeSingle();
+
+  if (error || !data) {
+    return { error: error?.message || 'not found', data: null };
+  }
+  return { error: null, data };
 }
 
-function isValidNonce(n) {
-  return typeof n === 'string' && /^[0-9a-f]{6,32}$/i.test(n);
-}
-
-function isFreshTs(t) {
-  if (!t) return true;
-  const diff = Math.abs(Math.floor(Date.now() / 1000) - parseInt(t, 10));
-  return Number.isFinite(diff) && diff <= 120;
-}
-
-async function fetchScript(supabase, key) {
+async function getScriptCode(supabase, key) {
   const { data, error } = await supabase
     .from('scripts')
     .select('*')
     .eq('id', key)
     .maybeSingle();
 
-  if (error || !data) return { script: null, code: '' };
+  if (error || !data) {
+    return { error: error?.message || 'not found', script: null, code: '' };
+  }
 
   const code =
     data.lua_code ||
@@ -87,11 +132,40 @@ async function fetchScript(supabase, key) {
     data.source_code ||
     '';
 
-  return { script: data, code };
+  return { error: null, script: data, code };
+}
+
+async function checkOwnerPaid(supabase, ownerKey) {
+  if (!ownerKey) return { paid: true, expired: false };
+
+  if (ownerKey.startsWith('LXR-ADMIN-')) {
+    return { paid: true, expired: false };
+  }
+
+  const { data: owner } = await supabase
+    .from('users')
+    .select('plan, api_key, expires')
+    .eq('api_key', ownerKey)
+    .maybeSingle();
+
+  if (!owner) {
+    if (
+      ownerKey.startsWith('LXR-BASIC-') ||
+      ownerKey.startsWith('LXR-PREMIUM-') ||
+      ownerKey.startsWith('LXR-PRO-')
+    ) {
+      return { paid: true, expired: false };
+    }
+    return { paid: false, expired: false };
+  }
+
+  const paid = isPaidOwner(owner);
+  const expired = !!(owner.expires && new Date(owner.expires) < new Date());
+  return { paid, expired, owner };
 }
 
 function buildStage1(apiBase, key) {
-  return `-- Luarix Stage 1 (Mobile Fixed)
+  const stage1Raw = `-- Luarix Stage 1
 local function _d(t,k)
   local o,s={},string.char
   local bx=(bit32 and bit32.bxor) or function(a,b)
@@ -145,14 +219,45 @@ local function _run()
     end
   end)
 
+  local HTTP_TIMEOUT = 8
+  local _httpFn = (syn and syn.request) or (http and http.request) or http_request or request
+  if _httpFn then
+    local function safeRequest(opts)
+      local result, finished = nil, false
+      local spawnFn = (task and task.spawn) or spawn
+      local waitFn  = (task and task.wait) or wait
+      local clockFn = os.clock or tick
+      if not spawnFn or not waitFn then
+        local ok, res = _pcall(_httpFn, opts)
+        if ok then return res end
+        return nil
+      end
+      spawnFn(function()
+        local ok, res = _pcall(_httpFn, opts)
+        if ok then result = res end
+        finished = true
+      end)
+      local t0 = clockFn()
+      while not finished and (clockFn() - t0) < HTTP_TIMEOUT do
+        waitFn(0.1)
+      end
+      if not finished then return { StatusCode = 0, Body = "" } end
+      return result
+    end
+    if syn and syn.request then syn.request = function(o) return safeRequest(o) end end
+    if http and http.request then http.request = function(o) return safeRequest(o) end end
+    if http_request then http_request = function(o) return safeRequest(o) end end
+    if request then request = function(o) return safeRequest(o) end end
+  end
+
   local function _fetch(url)
     if game and game.HttpGet then
       local ok, res = _pcall(function() return game:HttpGet(url) end)
       if ok and _type(res) == "string" and #res > 0 then return res end
     end
-    local req = (syn and syn.request) or (http and http.request) or http_request or request
-    if req then
-      local ok, r = _pcall(req, { Url = url, Method = "GET" })
+    local reqFn = (syn and syn.request) or (http and http.request) or http_request or request
+    if reqFn then
+      local ok, r = _pcall(reqFn, { Url = url, Method = "GET" })
       if ok and _type(r) == "table" and r.Body and #_tostr(r.Body) > 0 then return r.Body
       elseif ok and _type(r) == "string" and #r > 0 then return r end
     end
@@ -201,8 +306,8 @@ local function _run()
     return
   end
 
-  local tok = body:match("^%-%-TOKEN:([^\\n]+)")
-  local _, ct, rest = body:match("^%-%-TOKEN:[^\\n]+\\n%-%-CHUNK:(%d+)/(%d+)\\n(.*)$")
+  local tok = body:match("^%-%-TOKEN:([^\\r\\n]+)")
+  local _, ct, rest = body:match("^%-%-TOKEN:[^\\r\\n]+\\n%-%-CHUNK:(%d+)/(%d+)\\n(.*)$")
   if not tok or not ct then
     warn("[Luarix] Invalid chunk 0 header.")
     return
@@ -210,15 +315,25 @@ local function _run()
 
   local total = tonumber(ct)
   local parts = { rest or "" }
+  local failedChunk = nil
   for i = 1, total - 1 do
     local url = API .. "/api/raw?key=" .. KEY .. "&stage=chunk&chunk=" .. i .. "&token=" .. tok .. "&fp=" .. fp
     local b = _fetch(url)
     if _type(b) ~= "string" or #b < 10 then
-      warn("[Luarix] Failed to fetch chunk " .. i)
+      failedChunk = i
       break
     end
     local _, _, r = b:match("^%-%-CHUNK:(%d+)/(%d+)\\n(.*)$")
-    if r then parts[#parts + 1] = r end
+    if not r then
+      failedChunk = i
+      break
+    end
+    parts[#parts + 1] = r
+  end
+
+  if failedChunk then
+    warn("[Luarix] Failed to fetch chunk " .. failedChunk)
+    return
   end
 
   local code = table.concat(parts)
@@ -228,9 +343,13 @@ local function _run()
     return
   end
 
-  local ok, fn = _pcall(_ls, code)
-  if not ok or _type(fn) ~= "function" then
-    warn("[Luarix] compile failed: " .. _tostr(fn))
+  local ok, fn, cerr = _pcall(_ls, code)
+  if not ok then
+    warn("[Luarix] Inner compile error: " .. _tostr(fn))
+    return
+  end
+  if _type(fn) ~= "function" then
+    warn("[Luarix] Inner compile failed: " .. _tostr(cerr))
     return
   end
   local runOk, runErr = _pcall(fn)
@@ -242,9 +361,14 @@ if not _ok then
   warn("[Luarix] Loader fatal error: " .. tostring(_err))
 end
 `.trim();
+
+  try {
+    return luarixNG(stage1Raw, { maxSize: 2_000_000, layers: 3 });
+  } catch (e) {
+    return stage1Raw;
+  }
 }
 
-// api/raw.js — PART 2/2
 export default async function handler(req, res) {
   const { key, stage, chunk, token, fp, nonce, t, browser } = req.query;
 
@@ -275,37 +399,36 @@ export default async function handler(req, res) {
   }
 
   try {
-    const supabaseUrl = process.env.SUPABASE_URL;
-    const supabaseKey =
-      process.env.SUPABASE_SERVICE_KEY ||
-      process.env.SUPABASE_SERVICE_ROLE_KEY ||
-      process.env.SUPABASE_ANON_KEY;
-
-    if (!supabaseUrl || !supabaseKey) {
+    const supabase = await getSupabase();
+    if (!supabase) {
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       return res.status(500).send(luaError('Server config missing (Supabase env vars).'));
     }
 
-    const supabase = createClient(supabaseUrl, supabaseKey);
-
     if (!stage) {
-      const { data: meta, error } = await supabase
-        .from('scripts')
-        .select('is_disabled')
-        .eq('id', key)
-        .maybeSingle();
-
-      if (error) {
+      const meta = await getMeta(supabase, key);
+      if (meta.error) {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-        return res.status(500).send(luaError('Database error: ' + (error.message || 'unknown')));
+        return res
+          .status(meta.error === 'not found' ? 404 : 500)
+          .send(luaError('Database error: ' + meta.error));
       }
-      if (!meta) {
+      if (!meta.data) {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         return res.status(404).send(luaError('Script not found.'));
       }
-      if (meta.is_disabled) {
+      if (meta.data.is_disabled) {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         return res.status(403).send(luaError('Script is Disabled by owner (Kill Switch ON).'));
+      }
+      const ownerCheck = await checkOwnerPaid(supabase, meta.data.api_key);
+      if (!ownerCheck.paid) {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        return res.status(403).send(luaError('Script owner free plan discontinued. Paid plan required.'));
+      }
+      if (ownerCheck.expired) {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        return res.status(403).send(luaError('Script owner subscription expired.'));
       }
 
       const loader = buildStage1(apiBase, key);
@@ -337,8 +460,8 @@ export default async function handler(req, res) {
         }
       }
 
-      const { script, code } = await fetchScript(supabase, key);
-      if (!script) {
+      const { script, code, error } = await getScriptCode(supabase, key);
+      if (error || !script) {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         return res.status(404).send(luaError('Script not found.'));
       }
@@ -346,6 +469,16 @@ export default async function handler(req, res) {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         return res.status(403).send(luaError('Script is Disabled by owner (Kill Switch ON).'));
       }
+      const ownerCheck = await checkOwnerPaid(supabase, script.api_key);
+      if (!ownerCheck.paid) {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        return res.status(403).send(luaError('Script owner free plan discontinued. Paid plan required.'));
+      }
+      if (ownerCheck.expired) {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        return res.status(403).send(luaError('Script owner subscription expired.'));
+      }
+
       if (!code || !code.trim()) {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         return res.status(404).send(luaError('Script code empty in DB. Re-save script in dashboard.'));
@@ -373,6 +506,8 @@ export default async function handler(req, res) {
     return res.status(400).send(luaError('Unknown request stage.'));
   } catch (e) {
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-    return res.status(500).send(luaError('Server exception: ' + (e && e.message ? e.message : 'unknown')));
+    return res
+      .status(500)
+      .send(luaError('Server exception: ' + (e && e.message ? e.message : 'unknown')));
   }
 }
